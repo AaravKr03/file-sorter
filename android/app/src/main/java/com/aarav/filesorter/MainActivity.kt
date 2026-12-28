@@ -7,13 +7,16 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -44,6 +47,13 @@ private enum class MobileView { Home, Preview, Duplicates, LargeFiles }
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(TerracottaPalette.SidebarBg.toArgb()),
+            navigationBarStyle = SystemBarStyle.light(
+                TerracottaPalette.CanvasBg.toArgb(),
+                TerracottaPalette.CanvasBg.toArgb()
+            )
+        )
         setContent {
             FileSorterTheme {
                 FileSorterScreen()
@@ -107,11 +117,12 @@ private fun FileSorterScreen() {
             .fillMaxSize()
             .background(TerracottaPalette.CanvasBg)
     ) {
-        // Warm terracotta top banner
+        // Warm terracotta top banner (color extends behind status bar, content padded below cutout/status bar)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(TerracottaPalette.SidebarBg)
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                 .padding(horizontal = 18.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
@@ -141,6 +152,7 @@ private fun FileSorterScreen() {
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
                 .padding(horizontal = 16.dp),
             contentPadding = PaddingValues(vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
