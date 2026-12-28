@@ -1,6 +1,4 @@
-use crate::sorter::{self, SortMode, SortOptions, SortPlan};
-use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use crate::sorter::{self, SortMode, SortOptions};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -21,10 +19,26 @@ fn create_synthetic_tree(root: &Path) -> usize {
     fs::create_dir_all(root).unwrap();
     let mut created = 0usize;
 
+    // Loose files including realistic duplicate pairs & large-ish payloads
+    let payload_a = vec![b'A'; 64 * 1024];
+    let payload_b = vec![b'B'; 64 * 1024];
+    let payload_big = vec![b'Z'; 2 * 1024 * 1024];
     for i in 0..LOOSE_FILES {
         let ext = SAMPLE_EXTS[i % SAMPLE_EXTS.len()];
         let p = root.join(format!("item_{i:05}.{ext}"));
-        fs::write(p, b"x").unwrap();
+        if i < 40 {
+            // 20 identical 64KB duplicate pairs
+            fs::write(p, &payload_a).unwrap();
+        } else if i < 80 {
+            // 40 same-size (64KB) non-matching files (tests partial-hash fast rejection!)
+            let mut buf = payload_b.clone();
+            buf[0] = i as u8;
+            fs::write(p, &buf).unwrap();
+        } else if i < 85 {
+            fs::write(p, &payload_big).unwrap();
+        } else {
+            fs::write(p, b"x").unwrap();
+        }
         created += 1;
     }
 
@@ -63,76 +77,17 @@ fn create_synthetic_tree(root: &Path) -> usize {
     created
 }
 
-fn temp_bench_root(tag: &str) -> PathBuf {
+fn temp_bench_root() -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    std::env::temp_dir().join(format!("file_sorter_bench_{tag}_{nanos}"))
-}
-
-#[cfg(windows)]
-fn win32_move_file(from: &Path, to: &Path) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
-    let mut f: Vec<u16> = from.as_os_str().encode_wide().collect();
-    f.push(0);
-    let mut t: Vec<u16> = to.as_os_str().encode_wide().collect();
-    t.push(0);
-    unsafe { MoveFileW(f.as_ptr(), t.as_ptr()) != 0 }
-}
-
-#[cfg(windows)]
-fn win32_move_file_buf(from: &Path, to: &Path, f_buf: &mut Vec<u16>, t_buf: &mut Vec<u16>) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
-    f_buf.clear();
-    f_buf.extend(from.as_os_str().encode_wide());
-    f_buf.push(0);
-    t_buf.clear();
-    t_buf.extend(to.as_os_str().encode_wide());
-    t_buf.push(0);
-    unsafe { MoveFileW(f_buf.as_ptr(), t_buf.as_ptr()) != 0 }
-}
-
-fn bench_strategy<F>(label: &str, plan: &SortPlan, run_move: F) -> (f64, f64)
-where
-    F: Fn(&[(PathBuf, PathBuf)]),
-{
-    let mut dest_dirs = rustc_hash::FxHashSet::default();
-    let pairs: Vec<(PathBuf, PathBuf)> = plan
-        .moves
-        .iter()
-        .map(|m| {
-            if let Some(p) = m.destination.parent() {
-                dest_dirs.insert(p.to_path_buf());
-            }
-            (m.source.clone(), m.destination.clone())
-        })
-        .collect();
-    for d in &dest_dirs {
-        let _ = fs::create_dir_all(d);
-    }
-
-    let t_fwd = Instant::now();
-    run_move(&pairs);
-    let fwd_ms = t_fwd.elapsed().as_secs_f64() * 1000.0;
-
-    let rev: Vec<(PathBuf, PathBuf)> = pairs.iter().map(|(a, b)| (b.clone(), a.clone())).collect();
-    let t_rev = Instant::now();
-    run_move(&rev);
-    let rev_ms = t_rev.elapsed().as_secs_f64() * 1000.0;
-
-    let _ = label;
-    (fwd_ms, rev_ms)
+    std::env::temp_dir().join(format!("file_sorter_bench_v2_{nanos}"))
 }
 
 pub fn run_bench() {
-    let root = temp_bench_root("matrix");
-    let t_setup = Instant::now();
+    let root = temp_bench_root();
     let total_files = create_synthetic_tree(&root);
-    let setup_ms = t_setup.elapsed().as_secs_f64() * 1000.0;
-
     let opts = SortOptions {
         mode: SortMode::CategoryAndExtension,
         include_subfolders: true,
@@ -142,252 +97,79 @@ pub fn run_bench() {
         ai_classify_all: false,
     };
 
-    // Plan best of 5
-    let mut best_plan_ms = f64::MAX;
-    let mut best_scan_ms = f64::MAX;
+    // 1. Folder Snapshot (best of 5)
+    let mut best_snap = f64::MAX;
+    let mut snap_files = 0usize;
+    for _ in 0..5 {
+        let t0 = Instant::now();
+        let s = sorter::scan_snapshot(&root, &opts).unwrap();
+        best_snap = best_snap.min(t0.elapsed().as_secs_f64() * 1000.0);
+        snap_files = s.total_files;
+    }
+
+    // 2. Plan (best of 5)
+    let mut best_plan = f64::MAX;
+    let mut best_scan = f64::MAX;
     let mut plan = None;
     for _ in 0..5 {
         let p = sorter::build_plan(&root, &opts).unwrap();
-        if p.metrics.plan_ms < best_plan_ms {
-            best_plan_ms = p.metrics.plan_ms;
-            best_scan_ms = p.metrics.scan_ms;
+        if p.metrics.plan_ms < best_plan {
+            best_plan = p.metrics.plan_ms;
+            best_scan = p.metrics.scan_ms;
         }
         plan = Some(p);
     }
     let plan = plan.unwrap();
-    let n = plan.moves.len();
 
-    let mut report = format!(
-        "=== FILE SORTER OPTIMIZATION MATRIX ===\n\
-         Files: {total_files} total | {n} movable | {} project/app dirs skipped | setup {setup_ms:.0} ms\n\
-         Current Scan (best/5): {best_scan_ms:.2} ms ({:.0} files/s)\n\
-         Current Plan (best/5): {best_plan_ms:.2} ms ({:.0} files/s)\n\n\
-         Strategy                                     | Move (ms) | Undo (ms) | Move files/s\n\
-         ---------------------------------------------+-----------+-----------+-------------\n",
-        plan.skipped_project_dirs,
-        total_files as f64 / (best_scan_ms / 1000.0),
-        total_files as f64 / (best_plan_ms / 1000.0),
-    );
-
-    // Strategy 1: 1-thread std::fs::rename
-    let (m, u) = bench_strategy("1T fs::rename", &plan, |pairs| {
-        for (a, b) in pairs {
-            let _ = fs::rename(a, b);
-        }
-    });
-    report.push_str(&format!(
-        "{:<44} | {:>9.1} | {:>9.1} | {:>12.0}\n",
-        "Pass 2: 1-thread fs::rename",
-        m,
-        u,
-        n as f64 / (m / 1000.0)
-    ));
-
-    // Strategy 2: 1-thread MoveFileW (reused UTF-16 buffers)
-    #[cfg(windows)]
-    {
-        let (m, u) = bench_strategy("1T MoveFileW reused buf", &plan, |pairs| {
-            let mut fb = Vec::with_capacity(260);
-            let mut tb = Vec::with_capacity(260);
-            for (a, b) in pairs {
-                win32_move_file_buf(a, b, &mut fb, &mut tb);
-            }
-        });
-        report.push_str(&format!(
-            "{:<44} | {:>9.1} | {:>9.1} | {:>12.0}\n",
-            "Pass 3: 1-thread MoveFileW (reused UTF-16)",
-            m,
-            u,
-            n as f64 / (m / 1000.0)
-        ));
+    // 3. Large Files (best of 5)
+    let mut best_large = f64::MAX;
+    let mut large_count = 0usize;
+    for _ in 0..5 {
+        let t0 = Instant::now();
+        let l = sorter::find_large_files_detailed(&root, &opts, 0, 50).unwrap();
+        best_large = best_large.min(t0.elapsed().as_secs_f64() * 1000.0);
+        large_count = l.files.len();
     }
 
-    // Strategy 3: 2-thread rayon pool
-    let pool2 = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
-    let (m, u) = bench_strategy("2T fs::rename", &plan, |pairs| {
-        pool2.install(|| {
-            pairs.par_iter().for_each(|(a, b)| {
-                let _ = fs::rename(a, b);
-            });
-        });
-    });
-    report.push_str(&format!(
-        "{:<44} | {:>9.1} | {:>9.1} | {:>12.0}\n",
-        "Pass 4: 2-thread fs::rename",
-        m,
-        u,
-        n as f64 / (m / 1000.0)
-    ));
-
-    // Strategy 4: 4-thread rayon pool
-    let pool4 = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
-    let (m, u) = bench_strategy("4T fs::rename", &plan, |pairs| {
-        pool4.install(|| {
-            pairs.par_iter().for_each(|(a, b)| {
-                let _ = fs::rename(a, b);
-            });
-        });
-    });
-    report.push_str(&format!(
-        "{:<44} | {:>9.1} | {:>9.1} | {:>12.0}\n",
-        "Pass 5: 4-thread fs::rename",
-        m,
-        u,
-        n as f64 / (m / 1000.0)
-    ));
-
-    // Beyond +1: Grouped by destination dir (1 worker per dest dir, 0 B-tree lock contention!)
-    let (m, u) = bench_strategy("Grouped by dest dir (2T)", &plan, |pairs| {
-        let mut buckets: FxHashMap<&Path, Vec<&(PathBuf, PathBuf)>> = FxHashMap::default();
-        for p in pairs {
-            let key = p.1.parent().unwrap_or(Path::new(""));
-            buckets.entry(key).or_default().push(p);
-        }
-        let lists: Vec<Vec<&(PathBuf, PathBuf)>> = buckets.into_values().collect();
-        pool2.install(|| {
-            lists.par_iter().for_each(|bucket| {
-                #[cfg(windows)]
-                {
-                    let mut fb = Vec::with_capacity(260);
-                    let mut tb = Vec::with_capacity(260);
-                    for (a, b) in bucket {
-                        win32_move_file_buf(a, b, &mut fb, &mut tb);
-                    }
-                }
-                #[cfg(not(windows))]
-                for (a, b) in bucket {
-                    let _ = fs::rename(a, b);
-                }
-            });
-        });
-    });
-    report.push_str(&format!(
-        "{:<44} | {:>9.1} | {:>9.1} | {:>12.0}\n",
-        "Beyond +1: Grouped dest dir (2T MoveFileW)",
-        m,
-        u,
-        n as f64 / (m / 1000.0)
-    ));
-
-    // Beyond +2: Grouped by dest dir (4T)
-    let (m, u) = bench_strategy("Grouped by dest dir (4T)", &plan, |pairs| {
-        let mut buckets: FxHashMap<&Path, Vec<&(PathBuf, PathBuf)>> = FxHashMap::default();
-        for p in pairs {
-            let key = p.1.parent().unwrap_or(Path::new(""));
-            buckets.entry(key).or_default().push(p);
-        }
-        let lists: Vec<Vec<&(PathBuf, PathBuf)>> = buckets.into_values().collect();
-        pool4.install(|| {
-            lists.par_iter().for_each(|bucket| {
-                #[cfg(windows)]
-                {
-                    let mut fb = Vec::with_capacity(260);
-                    let mut tb = Vec::with_capacity(260);
-                    for (a, b) in bucket {
-                        win32_move_file_buf(a, b, &mut fb, &mut tb);
-                    }
-                }
-                #[cfg(not(windows))]
-                for (a, b) in bucket {
-                    let _ = fs::rename(a, b);
-                }
-            });
-        });
-    });
-    report.push_str(&format!(
-        "{:<44} | {:>9.1} | {:>9.1} | {:>12.0}\n",
-        "Beyond +2: Grouped dest dir (4T MoveFileW)",
-        m,
-        u,
-        n as f64 / (m / 1000.0)
-    ));
-
-    // Beyond +3: Sorted by source path (NTFS MFT locality) + 1T MoveFileW
-    #[cfg(windows)]
-    {
-        let (m, u) = bench_strategy("Sorted src + 1T MoveFileW", &plan, |pairs| {
-            let mut order: Vec<usize> = (0..pairs.len()).collect();
-            order.sort_unstable_by(|&i, &j| pairs[i].0.cmp(&pairs[j].0));
-            let mut fb = Vec::with_capacity(260);
-            let mut tb = Vec::with_capacity(260);
-            for i in order {
-                win32_move_file_buf(&pairs[i].0, &pairs[i].1, &mut fb, &mut tb);
-            }
-        });
-        report.push_str(&format!(
-            "{:<44} | {:>9.1} | {:>9.1} | {:>12.0}\n",
-            "Beyond +3: Sorted src + 1T MoveFileW",
-            m,
-            u,
-            n as f64 / (m / 1000.0)
-        ));
+    // 4. Duplicates (best of 3)
+    let mut best_dup = f64::MAX;
+    let mut dup_groups = 0usize;
+    for _ in 0..3 {
+        let t0 = Instant::now();
+        let d = sorter::find_duplicates_detailed(&root, &opts, 1).unwrap();
+        best_dup = best_dup.min(t0.elapsed().as_secs_f64() * 1000.0);
+        dup_groups = d.groups.len();
     }
 
-    // Beyond +4: Sorted by dest path (cluster dest B-tree writes) + 1T MoveFileW
-    #[cfg(windows)]
-    {
-        let (m, u) = bench_strategy("Sorted dest + 1T MoveFileW", &plan, |pairs| {
-            let mut order: Vec<usize> = (0..pairs.len()).collect();
-            order.sort_unstable_by(|&i, &j| pairs[i].1.cmp(&pairs[j].1));
-            let mut fb = Vec::with_capacity(260);
-            let mut tb = Vec::with_capacity(260);
-            for i in order {
-                win32_move_file_buf(&pairs[i].0, &pairs[i].1, &mut fb, &mut tb);
-            }
-        });
-        report.push_str(&format!(
-            "{:<44} | {:>9.1} | {:>9.1} | {:>12.0}\n",
-            "Beyond +4: Sorted dest + 1T MoveFileW",
-            m,
-            u,
-            n as f64 / (m / 1000.0)
-        ));
-    }
-
-    // Beyond +5: 12T MoveFileW (reference vs 12T fs::rename)
-    #[cfg(windows)]
-    {
-        let (m, u) = bench_strategy("12T MoveFileW", &plan, |pairs| {
-            pairs.par_iter().for_each(|(a, b)| {
-                win32_move_file(a, b);
-            });
-        });
-        report.push_str(&format!(
-            "{:<44} | {:>9.1} | {:>9.1} | {:>12.0}\n",
-            "Beyond +5: 12-thread MoveFileW",
-            m,
-            u,
-            n as f64 / (m / 1000.0)
-        ));
-    }
-
-    // Check current production destination-bucketed MoveFileW engine (up to 6T + LPT scheduling!)
-    let rep = sorter::execute_plan(&root, &plan, false, true, |_, _| {});
+    // 5. Move + Undo
+    let rep = sorter::execute_plan(&root, &plan, opts.remove_empty_folders, true, |_, _| {});
     let urep = sorter::undo_last_sort(&root).unwrap();
-    let total_prod_ms = best_plan_ms + rep.metrics.move_ms + rep.metrics.undo_write_ms;
-    report.push_str(&format!(
-        "\n=== PRODUCTION ENGINE (Bucketed MoveFileW + LPT + Reused UTF-16) ===\n\
-         Scan (best/5)      : {best_scan_ms:.2} ms ({:.0} files/s)\n\
-         Plan (best/5)      : {best_plan_ms:.2} ms ({:.0} files/s)\n\
-         Move               : {:.1} ms ({:.0} files/s)\n\
-         Undo log write     : {:.2} ms\n\
-         Undo restore       : {:.1} ms ({:.0} files/s)\n\
-         Total sort rate    : {:.0} files/s ({total_prod_ms:.1} ms)\n",
-        total_files as f64 / (best_scan_ms / 1000.0),
-        total_files as f64 / (best_plan_ms / 1000.0),
+
+    let output = format!(
+        "=== FILE SORTER v0.2.0 RESPONSE-TIME BENCHMARK ===\n\
+         Total synthetic files : {total_files} ({snap_files} eligible, {} protected dirs skipped)\n\
+         Snapshot (best/5)     : {best_snap:.2} ms ({:.0} files/s)\n\
+         Scan (best/5)         : {best_scan:.2} ms ({:.0} files/s)\n\
+         Plan (best/5)         : {best_plan:.2} ms ({:.0} files/s)\n\
+         Large Files (best/5)  : {best_large:.2} ms (top {large_count})\n\
+         Duplicates (best/3)   : {best_dup:.2} ms ({dup_groups} group(s))\n\
+         Move (7,000 files)    : {:.2} ms ({:.0} files/s)\n\
+         Undo log write        : {:.2} ms\n\
+         Undo restore          : {:.2} ms ({:.0} files/s)\n",
+        plan.skipped_project_dirs,
+        snap_files as f64 / (best_snap / 1000.0),
+        total_files as f64 / (best_scan / 1000.0),
+        total_files as f64 / (best_plan / 1000.0),
         rep.metrics.move_ms,
-        n as f64 / (rep.metrics.move_ms / 1000.0),
+        rep.moved as f64 / (rep.metrics.move_ms / 1000.0),
         rep.metrics.undo_write_ms,
         urep.elapsed_ms,
-        n as f64 / (urep.elapsed_ms / 1000.0),
-        n as f64 / (total_prod_ms / 1000.0),
-    ));
-
-    println!("{report}");
-    let _ = fs::write(
-        std::env::temp_dir().join("file_sorter_last_bench.txt"),
-        &report,
+        urep.restored as f64 / (urep.elapsed_ms / 1000.0),
     );
-
+    println!("{output}");
+    let _ = fs::write(
+        std::env::temp_dir().join("file_sorter_v2_bench.txt"),
+        &output,
+    );
     let _ = fs::remove_dir_all(&root);
 }

@@ -1,7 +1,7 @@
 use crate::ai::{self, DownloadProgress, LocalAiEngine, ModelSpec, MODELS};
 use crate::sorter::{
-    self, DuplicateGroup, ExecutionReport, FileEntrySummary, FolderSnapshot, SortMode, SortOptions,
-    SortPlan, UndoReport,
+    self, DuplicateScanResult, ExecutionReport, FolderSnapshot, LargeFilesResult, SortMode,
+    SortOptions, SortPlan, UndoReport,
 };
 use crate::theme;
 use eframe::egui::{self, Align2, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Stroke, Vec2};
@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 const MAX_PREVIEW_LINES: usize = 200;
 
@@ -60,8 +61,8 @@ enum WorkerMessage {
         result: Result<UndoReport, String>,
         has_undo: bool,
     },
-    DuplicatesReady(Vec<DuplicateGroup>),
-    LargeFilesReady(Vec<FileEntrySummary>),
+    DuplicatesReady(DuplicateScanResult),
+    LargeFilesReady(LargeFilesResult),
     Failed(String),
     DownloadTick(DownloadProgress),
     DownloadDone {
@@ -88,8 +89,10 @@ pub struct FileSorterApp {
     snapshot: Option<FolderSnapshot>,
     preview_plan: Option<SortPlan>,
     preview_root: Option<PathBuf>,
-    duplicates: Vec<DuplicateGroup>,
-    large_files: Vec<FileEntrySummary>,
+    duplicates_result: Option<DuplicateScanResult>,
+    large_files_result: Option<LargeFilesResult>,
+    large_min_bytes: u64,
+    pending_delete: Option<PathBuf>,
     has_undo: bool,
     confirm_warning: Option<(String, Option<SortMode>)>,
     busy: bool,
@@ -129,8 +132,10 @@ impl FileSorterApp {
             snapshot: None,
             preview_plan: None,
             preview_root: None,
-            duplicates: Vec::new(),
-            large_files: Vec::new(),
+            duplicates_result: None,
+            large_files_result: None,
+            large_min_bytes: 0,
+            pending_delete: None,
             has_undo: false,
             confirm_warning: None,
             busy: false,
@@ -158,8 +163,9 @@ impl FileSorterApp {
         self.target_path = path.to_string_lossy().to_string();
         self.confirm_warning = None;
         self.preview_plan = None;
-        self.duplicates.clear();
-        self.large_files.clear();
+        self.duplicates_result = None;
+        self.large_files_result = None;
+        self.pending_delete = None;
         self.has_undo = sorter::has_undo_log(&path);
         self.refresh_snapshot();
     }
@@ -355,9 +361,9 @@ impl FileSorterApp {
         self.busy = true;
         self.busy_label = "Scanning duplicates...".to_string();
 
-        thread::spawn(move || match sorter::find_duplicates(&root, &options) {
-            Ok(groups) => {
-                let _ = tx.send(WorkerMessage::DuplicatesReady(groups));
+        thread::spawn(move || match sorter::find_duplicates_detailed(&root, &options, 1) {
+            Ok(res) => {
+                let _ = tx.send(WorkerMessage::DuplicatesReady(res));
             }
             Err(e) => {
                 let _ = tx.send(WorkerMessage::Failed(e));
@@ -375,19 +381,22 @@ impl FileSorterApp {
         }
         self.nav = NavView::LargeFiles;
         let options = self.options.clone();
+        let min_bytes = self.large_min_bytes;
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.busy = true;
         self.busy_label = "Ranking large files...".to_string();
 
-        thread::spawn(move || match sorter::find_large_files(&root, &options, 50) {
-            Ok(list) => {
-                let _ = tx.send(WorkerMessage::LargeFilesReady(list));
-            }
-            Err(e) => {
-                let _ = tx.send(WorkerMessage::Failed(e));
-            }
-        });
+        thread::spawn(
+            move || match sorter::find_large_files_detailed(&root, &options, min_bytes, 100) {
+                Ok(res) => {
+                    let _ = tx.send(WorkerMessage::LargeFilesReady(res));
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerMessage::Failed(e));
+                }
+            },
+        );
     }
 
     fn start_download(&mut self, spec: &'static ModelSpec) {
@@ -478,7 +487,12 @@ impl FileSorterApp {
             while let Ok(msg) = rx.try_recv() {
                 pending.push(msg);
             }
-            ctx.request_repaint();
+            if pending.is_empty() {
+                // Calm 20 Hz poll avoids burning CPU/GPU while background workers run at full speed.
+                ctx.request_repaint_after(Duration::from_millis(45));
+            } else {
+                ctx.request_repaint();
+            }
         }
 
         for msg in pending {
@@ -535,16 +549,25 @@ impl FileSorterApp {
                         Err(e) => self.status = e,
                     }
                 }
-                WorkerMessage::DuplicatesReady(groups) => {
+                WorkerMessage::DuplicatesReady(res) => {
                     finished = true;
-                    let count: usize = groups.iter().map(|g| g.paths.len()).sum();
-                    self.status = format!("Found {} duplicate group(s) ({} files).", groups.len(), count);
-                    self.duplicates = groups;
+                    self.status = format!(
+                        "{} duplicate group(s) · {} reclaimable ({:.1} ms)",
+                        res.groups.len(),
+                        sorter::format_bytes(res.total_reclaimable_bytes),
+                        res.scan_ms
+                    );
+                    self.duplicates_result = Some(res);
                 }
-                WorkerMessage::LargeFilesReady(list) => {
+                WorkerMessage::LargeFilesReady(res) => {
                     finished = true;
-                    self.status = format!("Showing top {} largest files.", list.len());
-                    self.large_files = list;
+                    self.status = format!(
+                        "Top {} large file(s) · {} total ({:.1} ms)",
+                        res.files.len(),
+                        sorter::format_bytes(res.total_bytes),
+                        res.scan_ms
+                    );
+                    self.large_files_result = Some(res);
                 }
                 WorkerMessage::Failed(err) => {
                     finished = true;
@@ -1278,17 +1301,25 @@ impl FileSorterApp {
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.label(
-                                    RichText::new(sorter::format_modified(f.modified))
-                                        .monospace()
-                                        .size(10.0)
-                                        .color(theme::TEXT_SECONDARY),
+                                    RichText::new(if f.modified_label.is_empty() {
+                                        sorter::format_modified(f.modified)
+                                    } else {
+                                        f.modified_label.clone()
+                                    })
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(theme::TEXT_SECONDARY),
                                 );
                                 ui.add_space(16.0);
                                 ui.label(
-                                    RichText::new(sorter::format_bytes(f.size_bytes))
-                                        .monospace()
-                                        .size(10.0)
-                                        .color(theme::TEXT_SECONDARY),
+                                    RichText::new(if f.size_label.is_empty() {
+                                        sorter::format_bytes(f.size_bytes)
+                                    } else {
+                                        f.size_label.clone()
+                                    })
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(theme::TEXT_SECONDARY),
                                 );
                                 ui.add_space(16.0);
                                 ui.label(
@@ -1321,92 +1352,370 @@ impl FileSorterApp {
             });
     }
 
-    fn render_duplicates_section(&self, ui: &mut egui::Ui) {
-        ui.label(
-            RichText::new("Duplicate Files (read-only)")
-                .size(13.5)
-                .strong()
-                .color(theme::TEXT_PRIMARY),
-        );
+    fn render_duplicates_section(&mut self, ui: &mut egui::Ui) {
+        let mut do_rescan = false;
+        let mut do_quarantine = false;
+        let mut reveal_path: Option<PathBuf> = None;
+        let mut confirm_del: Option<PathBuf> = None;
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Duplicate Files")
+                    .size(13.5)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add_enabled(!self.busy, egui::Button::new("Rescan")).clicked() {
+                    do_rescan = true;
+                }
+                let has_dups = self
+                    .duplicates_result
+                    .as_ref()
+                    .map(|r| !r.groups.is_empty())
+                    .unwrap_or(false);
+                if has_dups
+                    && ui
+                        .add_enabled(
+                            !self.busy,
+                            egui::Button::new(
+                                RichText::new("Move Extras to Review").color(theme::SIDEBAR_TEXT),
+                            )
+                            .fill(theme::SIDEBAR_BG),
+                        )
+                        .clicked()
+                {
+                    do_quarantine = true;
+                }
+            });
+        });
+
+        if let Some(pending) = self.pending_delete.clone() {
+            egui::Frame::NONE
+                .fill(theme::WARN_BG)
+                .stroke(Stroke::new(1.0_f32, theme::WARN_BORDER))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("Permanently delete {}?", pending.display()))
+                                .size(11.0)
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Delete").color(theme::SIDEBAR_TEXT),
+                                )
+                                .fill(theme::SIDEBAR_BG),
+                            )
+                            .clicked()
+                        {
+                            confirm_del = Some(pending);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.pending_delete = None;
+                        }
+                    });
+                });
+        }
+
         egui::Frame::NONE
             .fill(theme::CARD_BG)
             .stroke(Stroke::new(1.0_f32, theme::BORDER))
             .corner_radius(CornerRadius::same(12))
             .inner_margin(14.0)
             .show(ui, |ui| {
-                if self.duplicates.is_empty() {
-                    ui.label(
-                        RichText::new("No duplicate files detected in this folder.")
-                            .color(theme::TEXT_SECONDARY),
-                    );
-                } else {
-                    for grp in self.duplicates.iter().take(40) {
+                if let Some(res) = &self.duplicates_result {
+                    if res.groups.is_empty() {
                         ui.label(
                             RichText::new(format!(
-                                "{} copies · {} each",
-                                grp.paths.len(),
-                                sorter::format_bytes(grp.size_bytes)
+                                "No duplicate files found (scanned in {:.1} ms).",
+                                res.scan_ms
                             ))
-                            .strong()
-                            .size(11.5)
-                            .color(theme::ACCENT_DEEP),
+                            .color(theme::TEXT_SECONDARY),
                         );
-                        for p in &grp.paths {
-                            ui.label(
-                                RichText::new(format!("  {}", p.display()))
-                                    .monospace()
-                                    .size(10.2)
-                                    .color(theme::TEXT_PRIMARY),
-                            );
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} group(s) · {} duplicate files · {} reclaimable · scanned in {:.1} ms",
+                                res.groups.len(),
+                                res.total_duplicate_files,
+                                sorter::format_bytes(res.total_reclaimable_bytes),
+                                res.scan_ms
+                            ))
+                            .size(11.0)
+                            .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.separator();
+                        for grp in res.groups.iter().take(50) {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} copies · {} each · {} wasted",
+                                        grp.paths.len(),
+                                        grp.size_label,
+                                        sorter::format_bytes(grp.wasted_bytes)
+                                    ))
+                                    .strong()
+                                    .size(11.2)
+                                    .color(theme::ACCENT_DEEP),
+                                );
+                            });
+                            for (idx, p) in grp.paths.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    let tag = if idx == 0 { "[KEEP] " } else { "[DUP]  " };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("{tag}{}", p.display()))
+                                                .monospace()
+                                                .size(10.2)
+                                                .color(if idx == 0 {
+                                                    theme::SUCCESS
+                                                } else {
+                                                    theme::TEXT_PRIMARY
+                                                }),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Truncate),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if idx > 0 && ui.small_button("Delete").clicked() {
+                                                self.pending_delete = Some(p.clone());
+                                            }
+                                            if ui.small_button("Show").clicked() {
+                                                reveal_path = Some(p.clone());
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                            ui.add_space(6.0);
                         }
-                        ui.add_space(6.0);
                     }
+                } else {
+                    ui.label(
+                        RichText::new("Click Rescan to find exact duplicate files.")
+                            .color(theme::TEXT_SECONDARY),
+                    );
                 }
             });
+
+        if let Some(p) = reveal_path {
+            sorter::reveal_in_explorer(&p);
+        }
+        if let Some(p) = confirm_del {
+            match sorter::delete_single_file(&p) {
+                Ok(()) => {
+                    self.status = format!("Deleted {}", p.display());
+                    self.pending_delete = None;
+                    self.start_find_duplicates();
+                }
+                Err(e) => self.status = e,
+            }
+        }
+        if do_quarantine {
+            if let (Some(root), Some(res)) = (self.current_path(), &self.duplicates_result) {
+                match sorter::quarantine_duplicates(&root, &res.groups) {
+                    Ok((moved, reclaimed)) => {
+                        self.has_undo = sorter::has_undo_log(&root);
+                        self.total_organized += moved;
+                        self.status = format!(
+                            "Moved {moved} extra duplicate(s) ({}) to _Duplicates_Review (Undo supported).",
+                            sorter::format_bytes(reclaimed)
+                        );
+                        self.start_find_duplicates();
+                    }
+                    Err(e) => self.status = e,
+                }
+            }
+        }
+        if do_rescan {
+            self.start_find_duplicates();
+        }
     }
 
-    fn render_large_files_section(&self, ui: &mut egui::Ui) {
-        ui.label(
-            RichText::new("Largest Files")
-                .size(13.5)
-                .strong()
-                .color(theme::TEXT_PRIMARY),
-        );
+    fn render_large_files_section(&mut self, ui: &mut egui::Ui) {
+        let mut do_rescan = false;
+        let mut reveal_path: Option<PathBuf> = None;
+        let mut confirm_del: Option<PathBuf> = None;
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Large Files")
+                    .size(13.5)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            );
+            let presets: &[(&str, u64)] = &[
+                ("All", 0),
+                ("10 MB+", 10 * 1024 * 1024),
+                ("100 MB+", 100 * 1024 * 1024),
+                ("500 MB+", 500 * 1024 * 1024),
+                ("1 GB+", 1024 * 1024 * 1024),
+            ];
+            for &(label, bytes) in presets {
+                let active = self.large_min_bytes == bytes;
+                let btn = egui::Button::new(RichText::new(label).size(10.8).color(if active {
+                    theme::SIDEBAR_ACTIVE_FG
+                } else {
+                    theme::TEXT_SECONDARY
+                }))
+                .fill(if active {
+                    theme::SIDEBAR_ACTIVE_BG
+                } else {
+                    theme::CARD_BG
+                })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if active {
+                        theme::ACCENT_DEEP
+                    } else {
+                        theme::BORDER
+                    },
+                ))
+                .corner_radius(CornerRadius::same(6));
+                if ui.add_enabled(!self.busy, btn).clicked() {
+                    self.large_min_bytes = bytes;
+                    do_rescan = true;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add_enabled(!self.busy, egui::Button::new("Rescan")).clicked() {
+                    do_rescan = true;
+                }
+            });
+        });
+
+        if let Some(pending) = self.pending_delete.clone() {
+            egui::Frame::NONE
+                .fill(theme::WARN_BG)
+                .stroke(Stroke::new(1.0_f32, theme::WARN_BORDER))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("Permanently delete {}?", pending.display()))
+                                .size(11.0)
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Delete").color(theme::SIDEBAR_TEXT),
+                                )
+                                .fill(theme::SIDEBAR_BG),
+                            )
+                            .clicked()
+                        {
+                            confirm_del = Some(pending);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.pending_delete = None;
+                        }
+                    });
+                });
+        }
+
         egui::Frame::NONE
             .fill(theme::CARD_BG)
             .stroke(Stroke::new(1.0_f32, theme::BORDER))
             .corner_radius(CornerRadius::same(12))
             .inner_margin(14.0)
             .show(ui, |ui| {
-                if self.large_files.is_empty() {
-                    ui.label(
-                        RichText::new("Click Large Files to scan this folder.")
+                if let Some(res) = &self.large_files_result {
+                    if res.files.is_empty() {
+                        ui.label(
+                            RichText::new(format!(
+                                "No files match this size threshold (scanned in {:.1} ms).",
+                                res.scan_ms
+                            ))
                             .color(theme::TEXT_SECONDARY),
-                    );
-                } else {
-                    for f in &self.large_files {
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&f.name)
-                                        .size(11.2)
-                                        .color(theme::TEXT_PRIMARY),
-                                )
-                                .wrap_mode(egui::TextWrapMode::Truncate),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "Top {} file(s) · {} combined · scanned in {:.1} ms",
+                                res.files.len(),
+                                sorter::format_bytes(res.total_bytes),
+                                res.scan_ms
+                            ))
+                            .size(11.0)
+                            .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.separator();
+                        for (i, f) in res.files.iter().enumerate() {
+                            ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(sorter::format_bytes(f.size_bytes))
+                                    RichText::new(format!("{:>2}.", i + 1))
                                         .monospace()
-                                        .strong()
-                                        .size(10.8)
-                                        .color(theme::ACCENT_DEEP),
+                                        .size(10.2)
+                                        .color(theme::TEXT_MUTED),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&f.name)
+                                            .size(11.2)
+                                            .color(theme::TEXT_PRIMARY),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Truncate),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Delete").clicked() {
+                                            self.pending_delete = Some(f.path.clone());
+                                        }
+                                        if ui.small_button("Show").clicked() {
+                                            reveal_path = Some(f.path.clone());
+                                        }
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new(&f.size_label)
+                                                .monospace()
+                                                .strong()
+                                                .size(10.8)
+                                                .color(theme::ACCENT_DEEP),
+                                        );
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new(&f.ext_upper)
+                                                .monospace()
+                                                .size(9.8)
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                    },
                                 );
                             });
-                        });
+                        }
                     }
+                } else {
+                    ui.label(
+                        RichText::new("Click Rescan to scan for large files.")
+                            .color(theme::TEXT_SECONDARY),
+                    );
                 }
             });
+
+        if let Some(p) = reveal_path {
+            sorter::reveal_in_explorer(&p);
+        }
+        if let Some(p) = confirm_del {
+            match sorter::delete_single_file(&p) {
+                Ok(()) => {
+                    self.status = format!("Deleted {}", p.display());
+                    self.pending_delete = None;
+                    self.start_find_large_files();
+                }
+                Err(e) => self.status = e,
+            }
+        }
+        if do_rescan {
+            self.start_find_large_files();
+        }
     }
 
     fn render_ai_section(&mut self, ui: &mut egui::Ui) {
