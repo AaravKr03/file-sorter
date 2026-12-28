@@ -3,10 +3,24 @@
 mod ai;
 mod app;
 mod bench;
+mod media_meta;
 mod sorter;
 mod theme;
 
 use eframe::egui;
+use std::sync::Arc;
+
+const LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
+
+fn load_window_icon() -> Option<Arc<egui::IconData>> {
+    let img = image::load_from_memory(LOGO_PNG).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(Arc::new(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    }))
+}
 
 fn main() -> eframe::Result<()> {
     if std::env::args().any(|a| a == "--bench") {
@@ -14,11 +28,16 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("File Sorter — Sort. Simplify.")
+        .with_inner_size([980.0, 690.0])
+        .with_min_inner_size([800.0, 560.0]);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("File Sorter")
-            .with_inner_size([680.0, 540.0])
-            .with_min_inner_size([540.0, 440.0]),
+        viewport,
         ..Default::default()
     };
 
@@ -26,32 +45,25 @@ fn main() -> eframe::Result<()> {
         "File Sorter",
         options,
         Box::new(|cc| {
-            let mut visuals = egui::Visuals::dark();
-            visuals.panel_fill = theme::BG_BASE;
-            visuals.window_fill = theme::BG_BASE;
-            visuals.extreme_bg_color = theme::BG_SURFACE;
+            let mut visuals = egui::Visuals::light();
+            visuals.panel_fill = theme::CANVAS_BG;
+            visuals.window_fill = theme::CARD_BG;
+            visuals.extreme_bg_color = theme::CARD_BG;
             visuals.override_text_color = Some(theme::TEXT_PRIMARY);
-            visuals.hyperlink_color = theme::ACCENT;
-            visuals.widgets.noninteractive.bg_fill = theme::BG_SURFACE;
-            visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, theme::BORDER);
-            visuals.widgets.noninteractive.fg_stroke =
-                egui::Stroke::new(1.0_f32, theme::TEXT_SECONDARY);
-            visuals.widgets.inactive.bg_fill = theme::BG_ELEVATED;
-            visuals.widgets.inactive.weak_bg_fill = theme::BG_ELEVATED;
+            visuals.hyperlink_color = theme::ACCENT_DEEP;
+            visuals.widgets.inactive.bg_fill = theme::CARD_BG;
+            visuals.widgets.inactive.weak_bg_fill = theme::CARD_BG;
             visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, theme::BORDER);
             visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, theme::TEXT_PRIMARY);
-            visuals.widgets.hovered.bg_fill = theme::BG_HOVER;
-            visuals.widgets.hovered.weak_bg_fill = theme::BG_HOVER;
+            visuals.widgets.hovered.bg_fill = theme::CARD_HOVER;
+            visuals.widgets.hovered.weak_bg_fill = theme::CARD_HOVER;
             visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, theme::BORDER_STRONG);
-            visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, theme::TEXT_PRIMARY);
-            visuals.widgets.active.bg_fill = theme::ACCENT;
-            visuals.widgets.active.weak_bg_fill = theme::ACCENT;
-            visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, theme::ACCENT);
-            visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, theme::TEXT_PRIMARY);
-            visuals.selection.bg_fill = theme::ACCENT_TINT;
-            visuals.selection.stroke = egui::Stroke::new(1.0_f32, theme::ACCENT);
+            visuals.widgets.active.bg_fill = theme::SIDEBAR_BG;
+            visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, theme::SIDEBAR_TEXT);
+            visuals.selection.bg_fill = theme::SIDEBAR_ACTIVE_BG;
+            visuals.selection.stroke = egui::Stroke::new(1.0_f32, theme::ACCENT_DEEP);
             cc.egui_ctx.set_visuals(visuals);
-            Ok(Box::new(app::FileSorterApp::default()))
+            Ok(Box::new(app::FileSorterApp::new(cc, LOGO_PNG)))
         }),
     )
 }

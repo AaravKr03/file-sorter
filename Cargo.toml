@@ -1,8 +1,8 @@
 [package]
 name = "file-sorter"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "High-speed pure-Rust Windows folder and drive file sorter with local AI"
+description = "High-speed pure-Rust Windows folder and drive file sorter with EXIF device/date sorting and local AI"
 
 [dependencies]
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
@@ -16,12 +16,17 @@ candle-core = "0.11"
 candle-transformers = "0.11"
 tokenizers = { version = "1.0", features = ["regex"] }
 ureq = { version = "3.6", default-features = false, features = ["native-tls"] }
+nom-exif = "3.8"
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Storage_FileSystem",
     "Win32_Foundation",
 ] }
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
 
 [profile.release]
 opt-level = 3

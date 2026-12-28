@@ -1,22 +1,53 @@
 use crate::ai::{self, DownloadProgress, LocalAiEngine, ModelSpec, MODELS};
-use crate::sorter::{self, ExecutionReport, SortMode, SortOptions, SortPlan, UndoReport};
+use crate::sorter::{
+    self, DuplicateGroup, ExecutionReport, FileEntrySummary, FolderSnapshot, SortMode, SortOptions,
+    SortPlan, UndoReport,
+};
 use crate::theme;
-use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke, Vec2};
-use std::path::{Path, PathBuf};
+use eframe::egui::{self, Align2, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Stroke, Vec2};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-const MAX_PREVIEW_LINES: usize = 240;
+const MAX_PREVIEW_LINES: usize = 200;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveTab {
-    Sort,
-    Models,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NavView {
+    AllFiles,
+    Unsorted,
+    Category(&'static str),
+    Duplicates,
+    LargeFiles,
+    AiModel,
 }
 
+const SIDEBAR_ITEMS: &[(NavView, &str)] = &[
+    (NavView::AllFiles, "All Files"),
+    (NavView::Unsorted, "Unsorted"),
+    (NavView::Category("Images"), "Images"),
+    (NavView::Category("Documents"), "Documents"),
+    (NavView::Category("Spreadsheets"), "Spreadsheets"),
+    (NavView::Category("Presentations"), "Presentations"),
+    (NavView::Category("Archives"), "Archives"),
+    (NavView::Category("Videos"), "Videos"),
+    (NavView::Duplicates, "Duplicates"),
+    (NavView::LargeFiles, "Large Files"),
+    (NavView::AiModel, "AI Model"),
+];
+
+const DASHBOARD_CATEGORIES: &[&str] = &[
+    "Images",
+    "Documents",
+    "Spreadsheets",
+    "Presentations",
+    "Archives",
+    "Others",
+];
+
 enum WorkerMessage {
+    SnapshotReady(FolderSnapshot),
     PreviewReady {
         root: PathBuf,
         plan: SortPlan,
@@ -25,11 +56,13 @@ enum WorkerMessage {
         report: ExecutionReport,
         has_undo: bool,
     },
-    Failed(String),
     UndoFinished {
         result: Result<UndoReport, String>,
         has_undo: bool,
     },
+    DuplicatesReady(Vec<DuplicateGroup>),
+    LargeFilesReady(Vec<FileEntrySummary>),
+    Failed(String),
     DownloadTick(DownloadProgress),
     DownloadDone {
         model_id: &'static str,
@@ -42,39 +75,62 @@ enum WorkerMessage {
 }
 
 pub struct FileSorterApp {
-    tab: ActiveTab,
+    logo_tex: Option<egui::TextureHandle>,
+    nav: NavView,
     target_path: String,
+    search_query: String,
+    new_folder_name: String,
+    show_new_folder: bool,
     drives: Vec<PathBuf>,
     options: SortOptions,
     status: String,
-    metric_badge: String,
-    lines: Vec<(bool, String)>, // (is_meta_header, line)
+    total_organized: usize,
+    snapshot: Option<FolderSnapshot>,
+    preview_plan: Option<SortPlan>,
+    preview_root: Option<PathBuf>,
+    duplicates: Vec<DuplicateGroup>,
+    large_files: Vec<FileEntrySummary>,
     has_undo: bool,
-    confirm_warning: Option<String>,
+    confirm_warning: Option<(String, Option<SortMode>)>,
     busy: bool,
     busy_label: String,
     rx: Option<Receiver<WorkerMessage>>,
 
-    // Local AI state
+    // Local AI (SmolLM2 360M)
     active_model_id: Option<&'static str>,
     loaded_ai: Arc<Mutex<Option<LocalAiEngine>>>,
-    installed: [bool; 1],
+    installed: bool,
     downloading_id: Option<&'static str>,
     download_progress: Option<DownloadProgress>,
     download_cancel: Option<Arc<AtomicBool>>,
 }
 
-impl Default for FileSorterApp {
-    fn default() -> Self {
-        let installed = [ai::is_model_installed(&MODELS[0])];
+impl FileSorterApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, logo_png: &[u8]) -> Self {
+        let logo_tex = image::load_from_memory(logo_png).ok().map(|img| {
+            let rgba = img.into_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            cc.egui_ctx
+                .load_texture("app_logo", color_image, egui::TextureOptions::LINEAR)
+        });
+
         Self {
-            tab: ActiveTab::Sort,
+            logo_tex,
+            nav: NavView::AllFiles,
             target_path: String::new(),
+            search_query: String::new(),
+            new_folder_name: String::new(),
+            show_new_folder: false,
             drives: sorter::list_drives(),
             options: SortOptions::default(),
-            status: "Ready".to_string(),
-            metric_badge: String::new(),
-            lines: Vec::new(),
+            status: "Choose a folder or drive to organize.".to_string(),
+            total_organized: 0,
+            snapshot: None,
+            preview_plan: None,
+            preview_root: None,
+            duplicates: Vec::new(),
+            large_files: Vec::new(),
             has_undo: false,
             confirm_warning: None,
             busy: false,
@@ -82,28 +138,11 @@ impl Default for FileSorterApp {
             rx: None,
             active_model_id: None,
             loaded_ai: Arc::new(Mutex::new(None)),
-            installed,
+            installed: ai::is_model_installed(&MODELS[0]),
             downloading_id: None,
             download_progress: None,
             download_cancel: None,
         }
-    }
-}
-
-impl FileSorterApp {
-    fn refresh_installed(&mut self) {
-        for (i, m) in MODELS.iter().enumerate() {
-            self.installed[i] = ai::is_model_installed(m);
-        }
-    }
-
-    fn set_target(&mut self, path: PathBuf) {
-        self.target_path = path.to_string_lossy().to_string();
-        self.confirm_warning = None;
-        self.lines.clear();
-        self.metric_badge.clear();
-        self.refresh_undo_state();
-        self.status = "Folder selected".to_string();
     }
 
     fn current_path(&self) -> Option<PathBuf> {
@@ -115,11 +154,14 @@ impl FileSorterApp {
         }
     }
 
-    fn refresh_undo_state(&mut self) {
-        self.has_undo = self
-            .current_path()
-            .map(|p| sorter::has_undo_log(&p))
-            .unwrap_or(false);
+    fn set_target(&mut self, path: PathBuf) {
+        self.target_path = path.to_string_lossy().to_string();
+        self.confirm_warning = None;
+        self.preview_plan = None;
+        self.duplicates.clear();
+        self.large_files.clear();
+        self.has_undo = sorter::has_undo_log(&path);
+        self.refresh_snapshot();
     }
 
     fn pick_folder(&mut self) {
@@ -131,109 +173,58 @@ impl FileSorterApp {
         }
     }
 
-    fn start_download(&mut self, spec: &'static ModelSpec) {
-        if self.downloading_id.is_some() || self.busy {
+    fn refresh_snapshot(&mut self) {
+        let Some(root) = self.current_path() else {
+            return;
+        };
+        if self.busy {
             return;
         }
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_worker = Arc::clone(&cancel);
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
-        self.downloading_id = Some(spec.id);
-        self.download_cancel = Some(cancel);
-        self.download_progress = Some(DownloadProgress {
-            model_id: spec.id,
-            downloaded: 0,
-            total: spec.approx_bytes,
-            speed_mbps: 0.0,
-            stage: "Starting",
-        });
-        self.status = format!("Downloading {}", spec.display_name);
-
-        thread::spawn(move || {
-            let res = ai::download_model(spec, cancel_worker, |p| {
-                let _ = tx.send(WorkerMessage::DownloadTick(p));
-            });
-            let _ = tx.send(WorkerMessage::DownloadDone {
-                model_id: spec.id,
-                result: res,
-            });
-        });
-    }
-
-    fn cancel_download(&mut self) {
-        if let Some(cancel) = &self.download_cancel {
-            cancel.store(true, Ordering::Relaxed);
-        }
-    }
-
-    fn activate_model(&mut self, spec: &'static ModelSpec) {
-        if self.busy || self.downloading_id.is_some() {
-            return;
-        }
-        let loaded_ai = Arc::clone(&self.loaded_ai);
+        let options = self.options.clone();
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.busy = true;
-        self.busy_label = format!("Loading {}...", spec.display_name);
-        self.status = format!("Loading {}", spec.display_name);
+        self.busy_label = "Scanning...".to_string();
+        self.has_undo = sorter::has_undo_log(&root);
 
-        thread::spawn(move || {
-            let result = match LocalAiEngine::load(spec) {
-                Ok(engine) => {
-                    if let Ok(mut guard) = loaded_ai.lock() {
-                        *guard = Some(engine);
-                    }
-                    Ok(())
-                }
-                Err(e) => Err(e),
-            };
-            let _ = tx.send(WorkerMessage::ModelLoaded {
-                model_id: spec.id,
-                result,
-            });
+        thread::spawn(move || match sorter::scan_snapshot(&root, &options) {
+            Ok(snap) => {
+                let _ = tx.send(WorkerMessage::SnapshotReady(snap));
+            }
+            Err(err) => {
+                let _ = tx.send(WorkerMessage::Failed(err));
+            }
         });
     }
 
-    fn delete_model(&mut self, spec: &'static ModelSpec) {
-        if self.active_model_id == Some(spec.id) {
-            self.active_model_id = None;
-            self.options.ai_enabled = false;
-            if let Ok(mut guard) = self.loaded_ai.lock() {
-                *guard = None;
-            }
-        }
-        match ai::delete_model(spec) {
-            Ok(()) => {
-                self.refresh_installed();
-                self.status = format!("Removed {}", spec.display_name);
-            }
-            Err(e) => self.status = e,
-        }
-    }
-
-    fn run_preview(&mut self) {
+    fn run_preview(&mut self, override_mode: Option<SortMode>) {
         let Some(root) = self.current_path() else {
-            self.status = "Select a folder or drive first".to_string();
+            self.status = "Select a folder or drive first.".to_string();
             return;
         };
-
+        if self.busy {
+            return;
+        }
+        if let Some(m) = override_mode {
+            self.options.mode = m;
+        }
+        self.nav = NavView::Unsorted;
         self.confirm_warning = None;
         let options = self.options.clone();
         let loaded_ai = Arc::clone(&self.loaded_ai);
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.busy = true;
-        self.busy_label = if options.ai_enabled && self.active_model_id.is_some() {
-            "Scanning + AI...".to_string()
+        self.busy_label = if options.mode == SortMode::DeviceYearMonth {
+            "Reading photo/video metadata...".to_string()
+        } else if options.ai_enabled && self.active_model_id.is_some() {
+            "Scanning with AI...".to_string()
         } else {
-            "Scanning...".to_string()
+            "Building preview...".to_string()
         };
-        self.status = "Scanning...".to_string();
-        self.lines.clear();
 
         thread::spawn(move || {
-            let plan_res = if options.ai_enabled {
+            let plan_res = if options.ai_enabled && options.mode != SortMode::DeviceYearMonth {
                 if let Ok(mut guard) = loaded_ai.lock() {
                     sorter::build_plan_with_ai(&root, &options, guard.as_mut())
                 } else {
@@ -254,42 +245,46 @@ impl FileSorterApp {
         });
     }
 
-    fn start_sort(&mut self, confirmed: bool) {
+    fn start_sort(&mut self, confirmed: bool, override_mode: Option<SortMode>) {
         let Some(root) = self.current_path() else {
-            self.status = "Select a folder or drive first".to_string();
+            self.status = "Select a folder or drive first.".to_string();
             return;
         };
+        if self.busy {
+            return;
+        }
+        let effective_mode = override_mode.unwrap_or(self.options.mode);
 
         if !confirmed && sorter::is_system_drive_root(&root) {
-            self.confirm_warning = Some(
-                "Windows OS drive root selected. System and project folders will be skipped."
+            self.confirm_warning = Some((
+                "Windows drive root selected. System, project, and game folders will be skipped. Continue?"
                     .to_string(),
-            );
+                override_mode,
+            ));
             return;
         }
 
         if !confirmed && self.options.include_subfolders {
             let msg = if self.options.skip_project_and_app_folders {
-                "Sorting inside subfolders. Project, repo, and game folders will be skipped."
+                "Subfolders ON (project, repo, game & app folders skipped). Continue?"
             } else {
-                "Subfolders enabled with project skipping OFF. Proceed carefully."
+                "Warning: Subfolders ON with project skipping OFF! Continue?"
             };
-            self.confirm_warning = Some(msg.to_string());
+            self.confirm_warning = Some((msg.to_string(), override_mode));
             return;
         }
 
+        self.options.mode = effective_mode;
         self.confirm_warning = None;
         let options = self.options.clone();
         let loaded_ai = Arc::clone(&self.loaded_ai);
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.busy = true;
-        self.busy_label = "Sorting...".to_string();
-        self.status = "Sorting...".to_string();
-        self.lines.clear();
+        self.busy_label = "Organizing files...".to_string();
 
         thread::spawn(move || {
-            let plan = match if options.ai_enabled {
+            let plan = match if options.ai_enabled && options.mode != SortMode::DeviceYearMonth {
                 if let Ok(mut guard) = loaded_ai.lock() {
                     sorter::build_plan_with_ai(&root, &options, guard.as_mut())
                 } else {
@@ -336,9 +331,7 @@ impl FileSorterApp {
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.busy = true;
-        self.busy_label = "Restoring...".to_string();
-        self.status = "Restoring files...".to_string();
-        self.lines.clear();
+        self.busy_label = "Restoring files...".to_string();
 
         thread::spawn(move || {
             let result = sorter::undo_last_sort(&root);
@@ -347,9 +340,139 @@ impl FileSorterApp {
         });
     }
 
+    fn start_find_duplicates(&mut self) {
+        let Some(root) = self.current_path() else {
+            self.status = "Select a folder or drive first.".to_string();
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        self.nav = NavView::Duplicates;
+        let options = self.options.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        self.busy = true;
+        self.busy_label = "Scanning duplicates...".to_string();
+
+        thread::spawn(move || match sorter::find_duplicates(&root, &options) {
+            Ok(groups) => {
+                let _ = tx.send(WorkerMessage::DuplicatesReady(groups));
+            }
+            Err(e) => {
+                let _ = tx.send(WorkerMessage::Failed(e));
+            }
+        });
+    }
+
+    fn start_find_large_files(&mut self) {
+        let Some(root) = self.current_path() else {
+            self.status = "Select a folder or drive first.".to_string();
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        self.nav = NavView::LargeFiles;
+        let options = self.options.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        self.busy = true;
+        self.busy_label = "Ranking large files...".to_string();
+
+        thread::spawn(move || match sorter::find_large_files(&root, &options, 50) {
+            Ok(list) => {
+                let _ = tx.send(WorkerMessage::LargeFilesReady(list));
+            }
+            Err(e) => {
+                let _ = tx.send(WorkerMessage::Failed(e));
+            }
+        });
+    }
+
+    fn start_download(&mut self, spec: &'static ModelSpec) {
+        if self.downloading_id.is_some() || self.busy {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        self.downloading_id = Some(spec.id);
+        self.download_cancel = Some(cancel);
+        self.download_progress = Some(DownloadProgress {
+            model_id: spec.id,
+            downloaded: 0,
+            total: spec.approx_bytes,
+            speed_mbps: 0.0,
+            stage: "Starting",
+        });
+
+        thread::spawn(move || {
+            let res = ai::download_model(spec, cancel_worker, |p| {
+                let _ = tx.send(WorkerMessage::DownloadTick(p));
+            });
+            let _ = tx.send(WorkerMessage::DownloadDone {
+                model_id: spec.id,
+                result: res,
+            });
+        });
+    }
+
+    fn cancel_download(&mut self) {
+        if let Some(cancel) = &self.download_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn activate_model(&mut self, spec: &'static ModelSpec) {
+        if self.busy || self.downloading_id.is_some() {
+            return;
+        }
+        let loaded_ai = Arc::clone(&self.loaded_ai);
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        self.busy = true;
+        self.busy_label = format!("Loading {}...", spec.display_name);
+
+        thread::spawn(move || {
+            let result = match LocalAiEngine::load(spec) {
+                Ok(engine) => {
+                    if let Ok(mut guard) = loaded_ai.lock() {
+                        *guard = Some(engine);
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(WorkerMessage::ModelLoaded {
+                model_id: spec.id,
+                result,
+            });
+        });
+    }
+
+    fn delete_model(&mut self, spec: &'static ModelSpec) {
+        if self.active_model_id == Some(spec.id) {
+            self.active_model_id = None;
+            self.options.ai_enabled = false;
+            if let Ok(mut guard) = self.loaded_ai.lock() {
+                *guard = None;
+            }
+        }
+        match ai::delete_model(spec) {
+            Ok(()) => {
+                self.installed = ai::is_model_installed(&MODELS[0]);
+                self.status = format!("Removed {}.", spec.display_name);
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
     fn poll_worker(&mut self, ctx: &egui::Context) {
         let mut finished = false;
         let mut download_finished = false;
+        let mut need_refresh = false;
         let mut pending = Vec::new();
         if let Some(rx) = &self.rx {
             while let Ok(msg) = rx.try_recv() {
@@ -360,112 +483,82 @@ impl FileSorterApp {
 
         for msg in pending {
             match msg {
+                WorkerMessage::SnapshotReady(snap) => {
+                    finished = true;
+                    self.status = format!(
+                        "{} file(s) scanned in {:.1} ms ({} skipped project/app dir(s))",
+                        snap.total_files, snap.scan_ms, snap.skipped_project_dirs
+                    );
+                    self.snapshot = Some(snap);
+                }
                 WorkerMessage::PreviewReady { root, plan } => {
                     finished = true;
-                    self.lines = format_plan_lines(&root, &plan);
-                    let scan_fps = if plan.metrics.plan_ms > 0.0 {
-                        (plan.moves.len() + plan.skipped_already_sorted) as f64
-                            / (plan.metrics.plan_ms / 1000.0)
-                    } else {
-                        0.0
-                    };
-                    self.metric_badge = format!("{:.1} ms · {:.0}/s", plan.metrics.plan_ms, scan_fps);
-                    if plan.moves.is_empty() {
-                        self.status = format!(
-                            "Already organized ({} skipped)",
-                            plan.skipped_project_dirs
-                        );
-                    } else {
-                        let mut s = format!("{} file(s) ready to sort", plan.moves.len());
-                        if plan.skipped_project_dirs > 0 {
-                            s.push_str(&format!(" · {} protected dir(s)", plan.skipped_project_dirs));
-                        }
-                        if plan.metrics.ai_classified > 0 || plan.metrics.ai_cache_hits > 0 {
-                            s.push_str(&format!(
-                                " · AI {} new / {} cached",
-                                plan.metrics.ai_classified, plan.metrics.ai_cache_hits
-                            ));
-                        }
-                        self.status = s;
-                    }
+                    self.status = format!(
+                        "Preview: {} file(s) -> {} folder(s) ({:.1} ms)",
+                        plan.moves.len(),
+                        plan.category_counts.len(),
+                        plan.metrics.plan_ms
+                    );
+                    self.preview_root = Some(root);
+                    self.preview_plan = Some(plan);
                 }
                 WorkerMessage::Finished { report, has_undo } => {
                     finished = true;
                     self.has_undo = has_undo;
-                    if report.moved == 0 && report.failed == 0 && report.removed_empty_dirs == 0 {
-                        self.status = "Already organized".to_string();
-                        self.metric_badge.clear();
-                        self.lines.clear();
-                        continue;
+                    self.total_organized += report.moved;
+                    self.preview_plan = None;
+                    if report.moved == 0 && report.failed == 0 {
+                        self.status = "Folder is already organized.".to_string();
+                    } else {
+                        self.status = format!(
+                            "Sorted {} file(s) in {:.1} ms ({:.0} files/s).",
+                            report.moved,
+                            report.metrics.total_ms(),
+                            report.metrics.files_per_sec(report.moved)
+                        );
+                        need_refresh = true;
                     }
-                    let total_ms = report.metrics.total_ms();
-                    let fps = report.metrics.files_per_sec(report.moved);
-                    self.metric_badge = format!("{total_ms:.1} ms · {fps:.0}/s");
-                    let mut s = format!("Sorted {} file(s)", report.moved);
-                    if report.removed_empty_dirs > 0 {
-                        s.push_str(&format!(" · {} empty removed", report.removed_empty_dirs));
-                    }
-                    if report.failed > 0 {
-                        s.push_str(&format!(" · {} failed", report.failed));
-                    }
-                    self.status = s;
-
-                    let mut out = Vec::new();
-                    out.push((
-                        true,
-                        format!("Summary ({} folders)", report.category_counts.len()),
-                    ));
-                    for (cat, count) in report.sorted_categories() {
-                        out.push((false, format!("{cat:<18} {count} file(s)")));
-                    }
-                    for err in report.errors.iter().take(50) {
-                        out.push((false, format!("Error: {err}")));
-                    }
-                    self.lines = out;
-                }
-                WorkerMessage::Failed(err) => {
-                    finished = true;
-                    self.status = err;
-                    self.metric_badge.clear();
                 }
                 WorkerMessage::UndoFinished { result, has_undo } => {
                     finished = true;
                     self.has_undo = has_undo;
+                    self.preview_plan = None;
                     match result {
                         Ok(report) => {
-                            let fps = if report.elapsed_ms > 0.0 {
-                                report.restored as f64 / (report.elapsed_ms / 1000.0)
-                            } else {
-                                0.0
-                            };
-                            self.metric_badge = format!("{:.1} ms · {:.0}/s", report.elapsed_ms, fps);
-                            self.status = format!("Restored {} file(s)", report.restored);
-                            self.lines = report
-                                .errors
-                                .into_iter()
-                                .take(50)
-                                .map(|e| (false, format!("Error: {e}")))
-                                .collect();
+                            self.total_organized = self.total_organized.saturating_sub(report.restored);
+                            self.status = format!(
+                                "Restored {} file(s) in {:.1} ms.",
+                                report.restored, report.elapsed_ms
+                            );
+                            need_refresh = true;
                         }
-                        Err(err) => {
-                            self.status = err;
-                            self.metric_badge.clear();
-                        }
+                        Err(e) => self.status = e,
                     }
                 }
-                WorkerMessage::DownloadTick(progress) => {
-                    self.download_progress = Some(progress);
+                WorkerMessage::DuplicatesReady(groups) => {
+                    finished = true;
+                    let count: usize = groups.iter().map(|g| g.paths.len()).sum();
+                    self.status = format!("Found {} duplicate group(s) ({} files).", groups.len(), count);
+                    self.duplicates = groups;
+                }
+                WorkerMessage::LargeFilesReady(list) => {
+                    finished = true;
+                    self.status = format!("Showing top {} largest files.", list.len());
+                    self.large_files = list;
+                }
+                WorkerMessage::Failed(err) => {
+                    finished = true;
+                    self.status = err;
+                }
+                WorkerMessage::DownloadTick(p) => {
+                    self.download_progress = Some(p);
                 }
                 WorkerMessage::DownloadDone { model_id, result } => {
                     download_finished = true;
-                    self.refresh_installed();
+                    self.installed = ai::is_model_installed(&MODELS[0]);
                     match result {
-                        Ok(()) => {
-                            self.status = format!("{} ready", model_name(model_id));
-                        }
-                        Err(e) => {
-                            self.status = e;
-                        }
+                        Ok(()) => self.status = format!("{} downloaded and ready.", model_name(model_id)),
+                        Err(e) => self.status = e,
                     }
                 }
                 WorkerMessage::ModelLoaded { model_id, result } => {
@@ -474,11 +567,9 @@ impl FileSorterApp {
                         Ok(()) => {
                             self.active_model_id = Some(model_id);
                             self.options.ai_enabled = true;
-                            self.status = format!("{} active", model_name(model_id));
+                            self.status = format!("{} active (local CPU).", model_name(model_id));
                         }
-                        Err(e) => {
-                            self.status = e;
-                        }
+                        Err(e) => self.status = e,
                     }
                 }
             }
@@ -499,683 +590,946 @@ impl FileSorterApp {
                 self.rx = None;
             }
         }
+        if need_refresh && !self.busy {
+            self.refresh_snapshot();
+        }
     }
 
-    fn render_sort_tab(&mut self, ui: &mut egui::Ui) {
-        // Path input bar + Browse button inside clean card
-        egui::Frame::NONE
-            .fill(theme::BG_SURFACE)
-            .stroke(Stroke::new(1.0_f32, theme::BORDER))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                ui.horizontal(|ui| {
-                    let edit = egui::TextEdit::singleline(&mut self.target_path)
-                        .frame(false)
-                        .hint_text(
-                            RichText::new("Paste a folder or drive path...").color(theme::TEXT_MUTED),
-                        )
-                        .font(egui::FontId::monospace(12.5))
-                        .text_color(theme::TEXT_PRIMARY)
-                        .desired_width(ui.available_width() - 92.0);
-                    if ui.add_enabled(!self.busy, edit).changed() {
-                        self.confirm_warning = None;
-                        self.refresh_undo_state();
-                    }
+    fn render_sidebar(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::ZERO, theme::SIDEBAR_BG);
 
-                    let browse = egui::Button::new(
-                        RichText::new("Browse")
-                            .size(12.0)
-                            .color(theme::TEXT_PRIMARY),
-                    )
-                    .fill(theme::BG_ELEVATED)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER_STRONG))
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(Vec2::new(78.0, 26.0));
-                    if ui.add_enabled(!self.busy, browse).clicked() {
-                        self.pick_folder();
-                    }
-                });
+        let inner = rect.shrink2(Vec2::new(14.0, 22.0));
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
 
-                // Subtle hairline inside card
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
-                ui.painter().rect_filled(rect, CornerRadius::ZERO, theme::BORDER);
-
-                // Quick drive keycap pills
-                let drives = self.drives.clone();
-                let mut picked = None;
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new("DRIVES")
-                            .size(10.0)
-                            .color(theme::TEXT_MUTED),
-                    );
-                    ui.add_space(2.0);
-                    for drive in drives {
-                        let label = drive.to_string_lossy().to_string();
-                        let short = label.trim_end_matches('\\');
-                        let selected = self.target_path.eq_ignore_ascii_case(&label);
-                        let btn = egui::Button::new(
-                            RichText::new(short)
-                                .monospace()
-                                .size(11.0)
-                                .color(if selected {
-                                    theme::TEXT_PRIMARY
-                                } else {
-                                    theme::TEXT_SECONDARY
-                                }),
-                        )
-                        .fill(if selected {
-                            theme::ACCENT_TINT
-                        } else {
-                            theme::BG_ELEVATED
-                        })
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            if selected {
-                                theme::ACCENT
-                            } else {
-                                theme::BORDER
-                            },
-                        ))
-                        .corner_radius(CornerRadius::same(5))
-                        .min_size(Vec2::new(36.0, 22.0));
-                        if ui.add_enabled(!self.busy, btn).clicked() {
-                            picked = Some(drive);
-                        }
-                    }
-                });
-                if let Some(d) = picked {
-                    self.set_target(d);
+            for (view, label) in SIDEBAR_ITEMS {
+                let active = &self.nav == view;
+                let (item_rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), egui::Sense::click());
+                if active {
+                    ui.painter()
+                        .rect_filled(item_rect, CornerRadius::same(10), theme::SIDEBAR_ACTIVE_BG);
+                } else if resp.hovered() {
+                    ui.painter()
+                        .rect_filled(item_rect, CornerRadius::same(10), theme::SIDEBAR_HOVER);
                 }
-            });
 
-        ui.add_space(4.0);
-
-        // Sort mode segmented strip + example preview
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Structure").size(12.0).color(theme::TEXT_SECONDARY));
-            ui.add_space(4.0);
-            for mode in SortMode::ALL {
-                let selected = self.options.mode == mode;
-                let btn = egui::Button::new(
-                    RichText::new(mode.label())
-                        .size(11.5)
-                        .color(if selected {
-                            theme::TEXT_PRIMARY
-                        } else {
-                            theme::TEXT_SECONDARY
-                        }),
-                )
-                .fill(if selected {
-                    theme::ACCENT_TINT
+                let fg = if active {
+                    theme::SIDEBAR_ACTIVE_FG
                 } else {
-                    theme::BG_SURFACE
-                })
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    if selected {
-                        theme::ACCENT
-                    } else {
-                        theme::BORDER
-                    },
-                ))
-                .corner_radius(CornerRadius::same(6))
-                .min_size(Vec2::new(66.0, 25.0));
-                if ui.add_enabled(!self.busy, btn).clicked() {
-                    self.options.mode = mode;
-                }
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("Example:  {}", self.options.mode.example()))
-                    .monospace()
-                    .size(10.5)
-                    .color(theme::TEXT_MUTED),
-            );
-        });
-
-        // Clean options row
-        ui.horizontal_wrapped(|ui| {
-            let toggle = |ui: &mut egui::Ui, val: &mut bool, label: &str, enabled: bool| {
-                let color = if !enabled {
-                    theme::TEXT_MUTED
-                } else if *val {
-                    theme::TEXT_PRIMARY
-                } else {
-                    theme::TEXT_SECONDARY
+                    theme::SIDEBAR_TEXT
                 };
-                ui.add_enabled(
-                    enabled,
-                    egui::Checkbox::new(val, RichText::new(label).size(11.5).color(color)),
+                let dot = if matches!(view, NavView::AiModel) && self.active_model_id.is_some() {
+                    "  ●"
+                } else {
+                    ""
+                };
+                ui.painter().text(
+                    Pos2::new(item_rect.left() + 14.0, item_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    format!("{label}{dot}"),
+                    FontId::proportional(13.0),
+                    fg,
                 );
-            };
-            toggle(ui, &mut self.options.include_subfolders, "Subfolders", !self.busy);
-            toggle(
-                ui,
-                &mut self.options.skip_project_and_app_folders,
-                "Skip projects & games",
-                !self.busy,
-            );
-            toggle(ui, &mut self.options.remove_empty_folders, "Clean empty", !self.busy);
-            let ai_ready = self.active_model_id.is_some();
-            toggle(ui, &mut self.options.ai_enabled, "AI sort", !self.busy && ai_ready);
-            if !ai_ready && ui
-                .add(
-                    egui::Label::new(
-                        RichText::new("Install model ->")
-                            .size(11.0)
-                            .color(theme::ACCENT),
-                    )
-                    .sense(egui::Sense::click()),
-                )
-                .clicked()
-            {
-                self.tab = ActiveTab::Models;
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
+                    match view {
+                        NavView::Duplicates => self.start_find_duplicates(),
+                        NavView::LargeFiles => self.start_find_large_files(),
+                        _ => self.nav = view.clone(),
+                    }
+                }
             }
-        });
 
-        // Safety confirmation banner
-        if let Some(warning) = self.confirm_warning.clone() {
-            egui::Frame::NONE
-                .fill(theme::WARN_TINT)
-                .stroke(Stroke::new(1.0_f32, theme::WARN))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(12, 8))
+            // Push Sorted stat card to the bottom of the terracotta rail
+            let remaining = ui.available_height();
+            if remaining > 112.0 {
+                ui.add_space(remaining - 108.0);
+            }
+
+            let stat_rect = Rect::from_min_size(
+                ui.cursor().min,
+                Vec2::new(ui.available_width(), 100.0),
+            );
+            ui.painter()
+                .rect_filled(stat_rect, CornerRadius::same(14), theme::SIDEBAR_CARD);
+            ui.painter().circle_stroke(
+                Pos2::new(stat_rect.left() + 24.0, stat_rect.top() + 24.0),
+                9.5,
+                Stroke::new(1.5_f32, theme::SIDEBAR_TEXT),
+            );
+            ui.painter().text(
+                Pos2::new(stat_rect.left() + 24.0, stat_rect.top() + 24.0),
+                Align2::CENTER_CENTER,
+                "✓",
+                FontId::proportional(10.0),
+                theme::SIDEBAR_TEXT,
+            );
+            ui.painter().text(
+                Pos2::new(stat_rect.left() + 40.0, stat_rect.top() + 24.0),
+                Align2::LEFT_CENTER,
+                "Sorted",
+                FontId::proportional(11.5),
+                theme::SIDEBAR_TEXT,
+            );
+            ui.painter().text(
+                Pos2::new(stat_rect.left() + 16.0, stat_rect.top() + 58.0),
+                Align2::LEFT_CENTER,
+                format!("{}", self.total_organized),
+                FontId::proportional(29.0),
+                theme::SIDEBAR_TEXT,
+            );
+            ui.painter().text(
+                Pos2::new(stat_rect.left() + 16.0, stat_rect.top() + 82.0),
+                Align2::LEFT_CENTER,
+                "files organized",
+                FontId::proportional(10.5),
+                theme::SIDEBAR_TEXT_MUTED,
+            );
+        });
+    }
+
+    fn render_main(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, theme::CANVAS_BG);
+        let inner = rect.shrink2(Vec2::new(28.0, 22.0));
+
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(warning).size(11.5).color(theme::TEXT_PRIMARY));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Cancel")
-                                            .size(11.5)
-                                            .color(theme::TEXT_SECONDARY),
-                                    )
-                                    .fill(theme::BG_ELEVATED)
-                                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                                    .corner_radius(CornerRadius::same(6)),
-                                )
-                                .clicked()
-                            {
-                                self.confirm_warning = None;
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Confirm Sort")
-                                            .size(11.5)
-                                            .strong()
-                                            .color(theme::BG_BASE),
-                                    )
-                                    .fill(theme::WARN)
-                                    .corner_radius(CornerRadius::same(6)),
-                                )
-                                .clicked()
-                            {
-                                self.start_sort(true);
+                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 12.0);
+
+                    // === HERO HEADER (matching "Sort. Simplify." + logo) ===
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.label(
+                                RichText::new("Sort.")
+                                    .size(34.0)
+                                    .strong()
+                                    .color(theme::HERO_TITLE),
+                            );
+                            ui.label(
+                                RichText::new("Simplify.")
+                                    .size(34.0)
+                                    .strong()
+                                    .color(theme::HERO_TITLE),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Organize your files. Clear your mind.")
+                                    .size(12.5)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                        });
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                            if let Some(tex) = &self.logo_tex {
+                                let img_rect =
+                                    ui.allocate_exact_size(Vec2::splat(72.0), egui::Sense::hover()).0;
+                                ui.painter().rect_filled(
+                                    img_rect,
+                                    CornerRadius::same(18),
+                                    theme::CARD_BG,
+                                );
+                                ui.painter().rect_stroke(
+                                    img_rect,
+                                    CornerRadius::same(18),
+                                    Stroke::new(1.0_f32, theme::BORDER),
+                                    egui::StrokeKind::Inside,
+                                );
+                                ui.painter().image(
+                                    tex.id(),
+                                    img_rect.shrink(4.0),
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    egui::Color32::WHITE,
+                                );
                             }
                         });
                     });
-                });
-        }
 
-        ui.add_space(2.0);
-
-        // Primary action row
-        let can_act = !self.busy && self.downloading_id.is_none() && self.current_path().is_some();
-        ui.horizontal(|ui| {
-            let sort_btn = egui::Button::new(
-                RichText::new("Sort")
-                    .size(12.5)
-                    .strong()
-                    .color(if can_act {
-                        theme::TEXT_PRIMARY
-                    } else {
-                        theme::TEXT_MUTED
-                    }),
-            )
-            .fill(if can_act {
-                theme::ACCENT
-            } else {
-                theme::BG_ELEVATED
-            })
-            .stroke(Stroke::new(
-                1.0_f32,
-                if can_act {
-                    theme::ACCENT_HOVER
-                } else {
-                    theme::BORDER
-                },
-            ))
-            .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(88.0, 30.0));
-            if ui.add_enabled(can_act, sort_btn).clicked() {
-                self.start_sort(false);
-            }
-
-            let preview_btn = egui::Button::new(
-                RichText::new("Preview").size(12.5).color(if can_act {
-                    theme::TEXT_PRIMARY
-                } else {
-                    theme::TEXT_MUTED
-                }),
-            )
-            .fill(theme::BG_ELEVATED)
-            .stroke(Stroke::new(1.0_f32, theme::BORDER))
-            .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(88.0, 30.0));
-            if ui.add_enabled(can_act, preview_btn).clicked() {
-                self.run_preview();
-            }
-
-            let can_undo = can_act && self.has_undo;
-            let undo_btn = egui::Button::new(
-                RichText::new("Undo").size(12.5).color(if can_undo {
-                    theme::TEXT_PRIMARY
-                } else {
-                    theme::TEXT_MUTED
-                }),
-            )
-            .fill(if can_undo {
-                theme::BG_ELEVATED
-            } else {
-                theme::BG_SURFACE
-            })
-            .stroke(Stroke::new(
-                1.0_f32,
-                if can_undo {
-                    theme::BORDER_STRONG
-                } else {
-                    theme::BORDER
-                },
-            ))
-            .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(76.0, 30.0));
-            if ui.add_enabled(can_undo, undo_btn).clicked() {
-                self.start_undo();
-            }
-
-            if self.busy {
-                ui.add_space(4.0);
-                ui.spinner();
-                ui.label(RichText::new(&self.busy_label).size(11.5).color(theme::TEXT_SECONDARY));
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !self.metric_badge.is_empty() {
-                    ui.label(
-                        RichText::new(&self.metric_badge)
-                            .monospace()
-                            .size(10.5)
-                            .color(theme::TEXT_MUTED),
-                    );
-                }
-            });
-        });
-
-        // Clean elevated output surface
-        egui::Frame::NONE
-            .fill(theme::BG_SURFACE)
-            .stroke(Stroke::new(1.0_f32, theme::BORDER))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(14, 12))
-            .show(ui, |ui| {
-                let available = ui.available_size();
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .max_height(available.y.max(120.0))
-                    .show(ui, |ui| {
-                        if self.lines.is_empty() {
-                            ui.add_space((available.y * 0.28).max(20.0));
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    RichText::new("Select a folder or drive")
-                                        .size(13.0)
-                                        .color(theme::TEXT_SECONDARY),
-                                );
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(
-                                        "Preview inspects changes safely. Project repos, games, and apps are skipped automatically.",
+                    // === FOLDER / SEARCH PILL BAR + DRIVES ===
+                    egui::Frame::NONE
+                        .fill(theme::CARD_BG)
+                        .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let edit = egui::TextEdit::singleline(&mut self.target_path)
+                                    .frame(false)
+                                    .hint_text(
+                                        RichText::new("Select or paste a folder or drive...")
+                                            .color(theme::TEXT_MUTED),
                                     )
-                                    .size(11.0)
-                                    .color(theme::TEXT_MUTED),
+                                    .desired_width(ui.available_width() - 250.0);
+                                if ui.add_enabled(!self.busy, edit).lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    self.refresh_snapshot();
+                                }
+
+                                let browse = egui::Button::new(
+                                    RichText::new("Browse")
+                                        .size(11.5)
+                                        .strong()
+                                        .color(theme::SIDEBAR_TEXT),
+                                )
+                                .fill(theme::SIDEBAR_BG)
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(68.0, 26.0));
+                                if ui.add_enabled(!self.busy, browse).clicked() {
+                                    self.pick_folder();
+                                }
+
+                                for d in self.drives.clone().into_iter().take(4) {
+                                    let label = d.to_string_lossy().to_string();
+                                    let short = label.trim_end_matches('\\').to_string();
+                                    let active = self.target_path.eq_ignore_ascii_case(&label);
+                                    let btn = egui::Button::new(
+                                        RichText::new(&short).size(11.0).color(if active {
+                                            theme::SIDEBAR_ACTIVE_FG
+                                        } else {
+                                            theme::TEXT_SECONDARY
+                                        }),
+                                    )
+                                    .fill(if active {
+                                        theme::SIDEBAR_ACTIVE_BG
+                                    } else {
+                                        theme::CANVAS_BG
+                                    })
+                                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::new(32.0, 24.0));
+                                    if ui.add_enabled(!self.busy, btn).clicked() {
+                                        self.set_target(d);
+                                    }
+                                }
+                            });
+                        });
+
+                    // Search filter + compact sort controls strip
+                    ui.horizontal_wrapped(|ui| {
+                        egui::Frame::NONE
+                            .fill(theme::CARD_BG)
+                            .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.search_query)
+                                        .frame(false)
+                                        .hint_text("Filter files...")
+                                        .desired_width(120.0),
                                 );
                             });
+
+                        egui::ComboBox::from_id_salt("sort_mode_combo")
+                            .selected_text(self.options.mode.label())
+                            .width(148.0)
+                            .show_ui(ui, |ui| {
+                                for mode in SortMode::ALL {
+                                    ui.selectable_value(&mut self.options.mode, mode, mode.label());
+                                }
+                            });
+
+                        ui.checkbox(&mut self.options.include_subfolders, "Subfolders");
+                        ui.checkbox(&mut self.options.skip_project_and_app_folders, "Skip projects");
+                        ui.checkbox(&mut self.options.remove_empty_folders, "Clean empty");
+
+                        if ui
+                            .add_enabled(
+                                !self.busy && self.current_path().is_some(),
+                                egui::Button::new("Preview"),
+                            )
+                            .clicked()
+                        {
+                            self.run_preview(None);
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.busy && self.current_path().is_some(),
+                                egui::Button::new("+ Folder"),
+                            )
+                            .clicked()
+                        {
+                            self.show_new_folder = !self.show_new_folder;
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.busy && self.has_undo && self.current_path().is_some(),
+                                egui::Button::new("Undo"),
+                            )
+                            .clicked()
+                        {
+                            self.start_undo();
+                        }
+                    });
+
+                    // Optional inline New Folder input
+                    if self.show_new_folder {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new_folder_name)
+                                    .hint_text("New folder name...")
+                                    .desired_width(200.0),
+                            );
+                            if ui.button("Create").clicked() {
+                                if let Some(root) = self.current_path() {
+                                    match sorter::create_subfolder(&root, &self.new_folder_name) {
+                                        Ok(p) => {
+                                            self.status = format!("Created folder: {}", p.display());
+                                            self.new_folder_name.clear();
+                                            self.show_new_folder = false;
+                                            self.refresh_snapshot();
+                                        }
+                                        Err(e) => self.status = e,
+                                    }
+                                }
+                            }
+                        });
+                    }
+
+                    // Safety confirmation banner
+                    if let Some((warning, mode_opt)) = self.confirm_warning.clone() {
+                        egui::Frame::NONE
+                            .fill(theme::WARN_BG)
+                            .stroke(Stroke::new(1.0_f32, theme::WARN_BORDER))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(warning)
+                                            .size(11.5)
+                                            .color(theme::TEXT_PRIMARY),
+                                    );
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Yes, Sort")
+                                                    .color(theme::SIDEBAR_TEXT),
+                                            )
+                                            .fill(theme::SIDEBAR_BG),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.start_sort(true, mode_opt);
+                                    }
+                                    if ui.button("Cancel").clicked() {
+                                        self.confirm_warning = None;
+                                    }
+                                });
+                            });
+                    }
+
+                    // Status strip
+                    ui.horizontal(|ui| {
+                        if self.busy {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(&self.busy_label)
+                                    .size(11.5)
+                                    .color(theme::ACCENT_DEEP),
+                            );
                         } else {
-                            for (is_meta, line) in &self.lines {
-                                let color = if *is_meta {
-                                    theme::TEXT_SECONDARY
-                                } else {
-                                    theme::TEXT_PRIMARY
-                                };
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(line).monospace().size(11.2).color(color),
-                                    )
-                                    .wrap_mode(egui::TextWrapMode::Truncate),
-                                );
+                            ui.label(
+                                RichText::new(&self.status)
+                                    .size(11.5)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(self.options.mode.example())
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        });
+                    });
+
+                    // === QUICK ACTIONS (4 rounded cards) ===
+                    ui.label(
+                        RichText::new("Quick Actions")
+                            .size(13.5)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    let actions: [(&str, &str, u8); 4] = [
+                        ("Auto Sort", "Smart organize your files", 0),
+                        ("By Device", "Photos & videos by device", 1),
+                        ("Find Duplicates", "Detect identical files", 2),
+                        ("Large Files", "Inspect biggest files", 3),
+                    ];
+                    let card_gap = 10.0;
+                    let qw = (ui.available_width() - card_gap * 3.0) / 4.0;
+                    let mut clicked_action = None;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = card_gap;
+                        for (title, sub, kind) in actions {
+                            let (r, resp) = ui.allocate_exact_size(
+                                Vec2::new(qw.max(120.0), 102.0),
+                                egui::Sense::click(),
+                            );
+                            let bg = if resp.hovered() {
+                                theme::CARD_HOVER
+                            } else {
+                                theme::CARD_BG
+                            };
+                            ui.painter().rect_filled(r, CornerRadius::same(12), bg);
+                            ui.painter().rect_stroke(
+                                r,
+                                CornerRadius::same(12),
+                                Stroke::new(1.0_f32, theme::BORDER),
+                                egui::StrokeKind::Inside,
+                            );
+                            theme::paint_quick_icon(
+                                ui.painter(),
+                                Pos2::new(r.center().x, r.top() + 30.0),
+                                kind,
+                                theme::ACCENT,
+                            );
+                            ui.painter().text(
+                                Pos2::new(r.center().x, r.top() + 62.0),
+                                Align2::CENTER_CENTER,
+                                title,
+                                FontId::proportional(12.0),
+                                theme::TEXT_PRIMARY,
+                            );
+                            ui.painter().text(
+                                Pos2::new(r.center().x, r.top() + 80.0),
+                                Align2::CENTER_CENTER,
+                                sub,
+                                FontId::proportional(9.5),
+                                theme::TEXT_SECONDARY,
+                            );
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() {
+                                clicked_action = Some(kind);
                             }
                         }
                     });
-            });
+                    match clicked_action {
+                        Some(0) => self.start_sort(false, None),
+                        Some(1) => self.run_preview(Some(SortMode::DeviceYearMonth)),
+                        Some(2) => self.start_find_duplicates(),
+                        Some(3) => self.start_find_large_files(),
+                        _ => {}
+                    }
+
+                    // Switch lower area based on active sidebar item
+                    match &self.nav {
+                        NavView::AiModel => {
+                            self.render_ai_section(ui);
+                        }
+                        NavView::Duplicates => {
+                            self.render_duplicates_section(ui);
+                        }
+                        NavView::LargeFiles => {
+                            self.render_large_files_section(ui);
+                        }
+                        _ => {
+                            self.render_categories_grid(ui);
+                            self.render_files_table(ui);
+                        }
+                    }
+                });
+        });
     }
 
-    fn render_models_tab(&mut self, ui: &mut egui::Ui) {
+    fn render_categories_grid(&mut self, ui: &mut egui::Ui) {
         ui.label(
-            RichText::new("On-device AI models")
-                .size(14.0)
+            RichText::new("Categories")
+                .size(13.5)
                 .strong()
                 .color(theme::TEXT_PRIMARY),
         );
+        let counts = self
+            .snapshot
+            .as_ref()
+            .map(|s| &s.category_counts);
+        let max_count = counts
+            .and_then(|m| m.values().copied().max())
+            .unwrap_or(1)
+            .max(1) as f32;
+
+        let gap = 10.0;
+        let cw = (ui.available_width() - gap * 2.0) / 3.0;
+        let mut pick_cat = None;
+
+        for row in DASHBOARD_CATEGORIES.chunks(3) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for &cat in row {
+                    let count = counts.and_then(|m| m.get(cat).copied()).unwrap_or(0);
+                    let frac = (count as f32 / max_count).clamp(0.0, 1.0);
+                    let active = matches!(&self.nav, NavView::Category(c) if *c == cat);
+
+                    let (r, resp) = ui.allocate_exact_size(
+                        Vec2::new(cw.max(140.0), 96.0),
+                        egui::Sense::click(),
+                    );
+                    let bg = if resp.hovered() {
+                        theme::CARD_HOVER
+                    } else {
+                        theme::CARD_BG
+                    };
+                    ui.painter().rect_filled(r, CornerRadius::same(12), bg);
+                    ui.painter().rect_stroke(
+                        r,
+                        CornerRadius::same(12),
+                        Stroke::new(
+                            if active { 1.5_f32 } else { 1.0_f32 },
+                            if active {
+                                theme::ACCENT_DEEP
+                            } else {
+                                theme::BORDER
+                            },
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    theme::paint_folder_icon(
+                        ui.painter(),
+                        Pos2::new(r.left() + 14.0, r.top() + 14.0),
+                        Vec2::new(36.0, 28.0),
+                        if active {
+                            theme::ACCENT_DEEP
+                        } else {
+                            theme::ACCENT
+                        },
+                    );
+                    ui.painter().text(
+                        Pos2::new(r.left() + 14.0, r.top() + 54.0),
+                        Align2::LEFT_CENTER,
+                        cat,
+                        FontId::proportional(12.5),
+                        theme::TEXT_PRIMARY,
+                    );
+                    ui.painter().text(
+                        Pos2::new(r.left() + 14.0, r.top() + 70.0),
+                        Align2::LEFT_CENTER,
+                        format!("{count} files"),
+                        FontId::proportional(10.0),
+                        theme::TEXT_SECONDARY,
+                    );
+                    // Slim terracotta progress bar
+                    let bar = Rect::from_min_max(
+                        Pos2::new(r.left() + 14.0, r.bottom() - 12.0),
+                        Pos2::new(r.right() - 14.0, r.bottom() - 8.0),
+                    );
+                    ui.painter()
+                        .rect_filled(bar, CornerRadius::same(2), theme::BAR_TRACK);
+                    if count > 0 {
+                        let fill = Rect::from_min_size(
+                            bar.min,
+                            Vec2::new((bar.width() * frac).max(6.0), bar.height()),
+                        );
+                        ui.painter()
+                            .rect_filled(fill, CornerRadius::same(2), theme::ACCENT_DEEP);
+                    }
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        pick_cat = Some(cat);
+                    }
+                }
+            });
+        }
+        if let Some(cat) = pick_cat {
+            self.nav = NavView::Category(cat);
+        }
+    }
+
+    fn render_files_table(&mut self, ui: &mut egui::Ui) {
+        let is_preview = matches!(self.nav, NavView::Unsorted) && self.preview_plan.is_some();
+        let heading = if is_preview {
+            "Planned Moves (Preview)"
+        } else {
+            "Recent Files"
+        };
         ui.label(
-            RichText::new(
-                "Runs locally with pure-Rust Candle inference using SmolLM2 360M (Apache 2.0).",
-            )
-            .size(11.5)
-            .color(theme::TEXT_SECONDARY),
+            RichText::new(heading)
+                .size(13.5)
+                .strong()
+                .color(theme::TEXT_PRIMARY),
         );
-        ui.add_space(6.0);
 
-        let mut dl_action: Option<&'static ModelSpec> = None;
-        let mut cancel_action = false;
-        let mut load_action: Option<&'static ModelSpec> = None;
-        let mut delete_action: Option<&'static ModelSpec> = None;
+        let query = self.search_query.trim().to_ascii_lowercase();
 
-        for (i, spec) in MODELS.iter().enumerate() {
-            let installed = self.installed[i];
-            let is_active = self.active_model_id == Some(spec.id);
-            let is_downloading = self.downloading_id == Some(spec.id);
-
-            let border_color = if is_active {
-                theme::SUCCESS
-            } else if is_downloading {
-                theme::ACCENT
-            } else {
-                theme::BORDER
-            };
-
-            egui::Frame::NONE
-                .fill(theme::BG_SURFACE)
-                .stroke(Stroke::new(1.0_f32, border_color))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(16, 14))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 3.0;
+        egui::Frame::NONE
+            .fill(theme::CARD_BG)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                if is_preview {
+                    if let (Some(plan), Some(root)) = (&self.preview_plan, &self.preview_root) {
+                        let mut shown = 0usize;
+                        for mv in &plan.moves {
+                            let from = mv
+                                .source
+                                .strip_prefix(root)
+                                .unwrap_or(&mv.source)
+                                .display()
+                                .to_string();
+                            let to = mv
+                                .destination
+                                .strip_prefix(root)
+                                .unwrap_or(&mv.destination)
+                                .display()
+                                .to_string();
+                            if !query.is_empty()
+                                && !from.to_ascii_lowercase().contains(&query)
+                                && !to.to_ascii_lowercase().contains(&query)
+                            {
+                                continue;
+                            }
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(spec.display_name)
-                                        .size(13.5)
-                                        .strong()
-                                        .color(theme::TEXT_PRIMARY),
-                                );
-                                egui::Frame::NONE
-                                    .fill(if is_active {
-                                        theme::BG_ELEVATED
-                                    } else {
-                                        theme::BG_ELEVATED
-                                    })
-                                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                                    .corner_radius(CornerRadius::same(4))
-                                    .inner_margin(Margin::symmetric(6, 1))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(spec.tier_label)
-                                                .size(10.0)
-                                                .color(if is_active {
-                                                    theme::SUCCESS
-                                                } else {
-                                                    theme::TEXT_SECONDARY
-                                                }),
-                                        );
-                                    });
-                            });
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}  ·  Llama GGUF · Q4_K_M · Apache 2.0",
-                                    spec.size_label
-                                ))
-                                .monospace()
-                                .size(10.5)
-                                .color(theme::TEXT_MUTED),
-                            );
-                        });
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if is_downloading {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Cancel")
-                                                .size(11.5)
-                                                .color(theme::TEXT_PRIMARY),
-                                        )
-                                        .fill(theme::BG_ELEVATED)
-                                        .stroke(Stroke::new(1.0_f32, theme::WARN))
-                                        .corner_radius(CornerRadius::same(6))
-                                        .min_size(Vec2::new(68.0, 28.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    cancel_action = true;
-                                }
-                            } else if is_active {
-                                if ui
-                                    .add_enabled(
-                                        !self.busy,
-                                        egui::Button::new(
-                                            RichText::new("Remove")
-                                                .size(11.0)
-                                                .color(theme::TEXT_SECONDARY),
-                                        )
-                                        .fill(theme::BG_ELEVATED)
-                                        .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                                        .corner_radius(CornerRadius::same(6))
-                                        .min_size(Vec2::new(64.0, 28.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    delete_action = Some(spec);
-                                }
-                                ui.label(
-                                    RichText::new("● Active")
-                                        .size(11.5)
-                                        .strong()
-                                        .color(theme::SUCCESS),
-                                );
-                            } else if installed {
-                                if ui
-                                    .add_enabled(
-                                        !self.busy,
-                                        egui::Button::new(
-                                            RichText::new("Remove")
-                                                .size(11.0)
-                                                .color(theme::TEXT_SECONDARY),
-                                        )
-                                        .fill(theme::BG_ELEVATED)
-                                        .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                                        .corner_radius(CornerRadius::same(6))
-                                        .min_size(Vec2::new(64.0, 28.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    delete_action = Some(spec);
-                                }
-                                if ui
-                                    .add_enabled(
-                                        !self.busy && self.downloading_id.is_none(),
-                                        egui::Button::new(
-                                            RichText::new("Load")
-                                                .size(11.5)
-                                                .strong()
-                                                .color(theme::TEXT_PRIMARY),
-                                        )
-                                        .fill(theme::ACCENT)
-                                        .corner_radius(CornerRadius::same(6))
-                                        .min_size(Vec2::new(68.0, 28.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    load_action = Some(spec);
-                                }
-                            } else if ui
-                                .add_enabled(
-                                    !self.busy && self.downloading_id.is_none(),
-                                    egui::Button::new(
-                                        RichText::new("Download")
-                                            .size(11.5)
+                                let dev = mv
+                                    .device_label
+                                    .as_deref()
+                                    .map(|d| format!("[{d}] "))
+                                    .unwrap_or_default();
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("{dev}{from}"))
+                                            .size(11.0)
                                             .color(theme::TEXT_PRIMARY),
                                     )
-                                    .fill(theme::BG_ELEVATED)
-                                    .stroke(Stroke::new(1.0_f32, theme::BORDER_STRONG))
-                                    .corner_radius(CornerRadius::same(6))
-                                    .min_size(Vec2::new(82.0, 28.0)),
-                                )
-                                .clicked()
-                            {
-                                dl_action = Some(spec);
+                                    .wrap_mode(egui::TextWrapMode::Truncate),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("-> {to}"))
+                                                    .monospace()
+                                                    .size(10.2)
+                                                    .color(theme::ACCENT_DEEP),
+                                            )
+                                            .wrap_mode(egui::TextWrapMode::Truncate),
+                                        );
+                                    },
+                                );
+                            });
+                            shown += 1;
+                            if shown >= MAX_PREVIEW_LINES {
+                                break;
                             }
-                        });
-                    });
-
-                    if is_downloading {
-                        if let Some(p) = &self.download_progress {
-                            ui.add_space(10.0);
-                            let frac = if p.total > 0 {
-                                (p.downloaded as f32 / p.total as f32).clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            let (bar_rect, _) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), 6.0),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter().rect_filled(bar_rect, CornerRadius::same(3), theme::BG_ELEVATED);
-                            let fill_rect = egui::Rect::from_min_size(
-                                bar_rect.min,
-                                Vec2::new(bar_rect.width() * frac, bar_rect.height()),
-                            );
-                            ui.painter().rect_filled(fill_rect, CornerRadius::same(3), theme::ACCENT);
-                            ui.add_space(4.0);
+                        }
+                        if shown == 0 {
                             ui.label(
-                                RichText::new(format!(
-                                    "{}  ·  {:.0}%  ·  {:.1} MB/s  ({:.0} / {:.0} MB)",
-                                    p.stage,
-                                    frac * 100.0,
-                                    p.speed_mbps,
-                                    p.downloaded as f32 / (1024.0 * 1024.0),
-                                    p.total as f32 / (1024.0 * 1024.0),
-                                ))
-                                .monospace()
-                                .size(10.2)
-                                .color(theme::TEXT_SECONDARY),
+                                RichText::new("No matching moves to preview.")
+                                    .color(theme::TEXT_MUTED),
                             );
                         }
                     }
-                });
-            ui.add_space(4.0);
-        }
+                    return;
+                }
 
-        if let Some(s) = dl_action {
-            self.start_download(s);
-        }
-        if cancel_action {
-            self.cancel_download();
-        }
-        if let Some(s) = load_action {
-            self.activate_model(s);
-        }
-        if let Some(s) = delete_action {
-            self.delete_model(s);
-        }
-
-        ui.add_space(4.0);
-
-        // AI classification scope card
-        egui::Frame::NONE
-            .fill(theme::BG_SURFACE)
-            .stroke(Stroke::new(1.0_f32, theme::BORDER))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(14, 12))
-            .show(ui, |ui| {
-                let ai_ready = self.active_model_id.is_some();
-                ui.horizontal(|ui| {
+                // Normal Recent / Category Files table
+                let cat_filter = match &self.nav {
+                    NavView::Category(c) => Some(*c),
+                    _ => None,
+                };
+                if let Some(snap) = &self.snapshot {
+                    let source = if cat_filter.is_some() {
+                        &snap.all_files
+                    } else {
+                        &snap.recent_files
+                    };
+                    let mut shown = 0usize;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Name").size(10.5).color(theme::TEXT_MUTED));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new("Modified").size(10.5).color(theme::TEXT_MUTED));
+                            ui.add_space(40.0);
+                            ui.label(RichText::new("Size").size(10.5).color(theme::TEXT_MUTED));
+                            ui.add_space(28.0);
+                            ui.label(RichText::new("Type").size(10.5).color(theme::TEXT_MUTED));
+                        });
+                    });
+                    ui.separator();
+                    for f in source {
+                        if let Some(cf) = cat_filter {
+                            if f.category != cf {
+                                continue;
+                            }
+                        }
+                        if !query.is_empty() && !f.name.to_ascii_lowercase().contains(&query) {
+                            continue;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&f.name)
+                                        .size(11.2)
+                                        .color(theme::TEXT_PRIMARY),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Truncate),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(sorter::format_modified(f.modified))
+                                        .monospace()
+                                        .size(10.0)
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                                ui.add_space(16.0);
+                                ui.label(
+                                    RichText::new(sorter::format_bytes(f.size_bytes))
+                                        .monospace()
+                                        .size(10.0)
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                                ui.add_space(16.0);
+                                ui.label(
+                                    RichText::new(&f.ext_upper)
+                                        .monospace()
+                                        .size(10.0)
+                                        .color(theme::ACCENT_DEEP),
+                                );
+                            });
+                        });
+                        shown += 1;
+                        if shown >= 40 {
+                            break;
+                        }
+                    }
+                    if shown == 0 {
+                        ui.label(
+                            RichText::new("No files match the current view.")
+                                .size(11.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    }
+                } else {
                     ui.label(
-                        RichText::new("Classification mode")
-                            .size(12.0)
+                        RichText::new("Choose a folder or drive above to inspect your files.")
+                            .size(11.5)
+                            .color(theme::TEXT_MUTED),
+                    );
+                }
+            });
+    }
+
+    fn render_duplicates_section(&self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new("Duplicate Files (read-only)")
+                .size(13.5)
+                .strong()
+                .color(theme::TEXT_PRIMARY),
+        );
+        egui::Frame::NONE
+            .fill(theme::CARD_BG)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(14.0)
+            .show(ui, |ui| {
+                if self.duplicates.is_empty() {
+                    ui.label(
+                        RichText::new("No duplicate files detected in this folder.")
                             .color(theme::TEXT_SECONDARY),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let all_btn = egui::Button::new(
-                            RichText::new("Classify all")
-                                .size(11.0)
-                                .color(if self.options.ai_classify_all {
-                                    theme::TEXT_PRIMARY
-                                } else {
-                                    theme::TEXT_SECONDARY
-                                }),
-                        )
-                        .fill(if self.options.ai_classify_all {
-                            theme::ACCENT_TINT
-                        } else {
-                            theme::BG_ELEVATED
-                        })
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            if self.options.ai_classify_all {
-                                theme::ACCENT
-                            } else {
-                                theme::BORDER
-                            },
-                        ))
-                        .corner_radius(CornerRadius::same(5));
-                        if ui.add_enabled(ai_ready, all_btn).clicked() {
-                            self.options.ai_classify_all = true;
+                } else {
+                    for grp in self.duplicates.iter().take(40) {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} copies · {} each",
+                                grp.paths.len(),
+                                sorter::format_bytes(grp.size_bytes)
+                            ))
+                            .strong()
+                            .size(11.5)
+                            .color(theme::ACCENT_DEEP),
+                        );
+                        for p in &grp.paths {
+                            ui.label(
+                                RichText::new(format!("  {}", p.display()))
+                                    .monospace()
+                                    .size(10.2)
+                                    .color(theme::TEXT_PRIMARY),
+                            );
                         }
+                        ui.add_space(6.0);
+                    }
+                }
+            });
+    }
 
-                        let hybrid_btn = egui::Button::new(
-                            RichText::new("Hybrid (fast)")
-                                .size(11.0)
-                                .color(if !self.options.ai_classify_all {
-                                    theme::TEXT_PRIMARY
-                                } else {
-                                    theme::TEXT_SECONDARY
-                                }),
-                        )
-                        .fill(if !self.options.ai_classify_all {
-                            theme::ACCENT_TINT
-                        } else {
-                            theme::BG_ELEVATED
-                        })
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            if !self.options.ai_classify_all {
-                                theme::ACCENT
-                            } else {
-                                theme::BORDER
-                            },
-                        ))
-                        .corner_radius(CornerRadius::same(5));
-                        if ui.add_enabled(ai_ready, hybrid_btn).clicked() {
-                            self.options.ai_classify_all = false;
+    fn render_large_files_section(&self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new("Largest Files")
+                .size(13.5)
+                .strong()
+                .color(theme::TEXT_PRIMARY),
+        );
+        egui::Frame::NONE
+            .fill(theme::CARD_BG)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(14.0)
+            .show(ui, |ui| {
+                if self.large_files.is_empty() {
+                    ui.label(
+                        RichText::new("Click Large Files to scan this folder.")
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                } else {
+                    for f in &self.large_files {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&f.name)
+                                        .size(11.2)
+                                        .color(theme::TEXT_PRIMARY),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Truncate),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(sorter::format_bytes(f.size_bytes))
+                                        .monospace()
+                                        .strong()
+                                        .size(10.8)
+                                        .color(theme::ACCENT_DEEP),
+                                );
+                            });
+                        });
+                    }
+                }
+            });
+    }
+
+    fn render_ai_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new("Optional Local AI Model")
+                .size(13.5)
+                .strong()
+                .color(theme::TEXT_PRIMARY),
+        );
+        let spec = &MODELS[0];
+        let is_active = self.active_model_id == Some(spec.id);
+        let is_downloading = self.downloading_id == Some(spec.id);
+        let mut action = 0u8;
+
+        egui::Frame::NONE
+            .fill(theme::CARD_BG)
+            .stroke(Stroke::new(
+                1.0_f32,
+                if is_active {
+                    theme::SUCCESS
+                } else {
+                    theme::BORDER
+                },
+            ))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(16.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(spec.display_name)
+                                .size(14.5)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {} · Llama GGUF Q4_K_M · Apache 2.0",
+                                spec.tier_label, spec.size_label
+                            ))
+                            .monospace()
+                            .size(10.2)
+                            .color(theme::TEXT_SECONDARY),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if is_downloading {
+                            if ui.button("Cancel").clicked() {
+                                action = 2;
+                            }
+                        } else if is_active {
+                            if ui.button("Remove").clicked() {
+                                action = 4;
+                            }
+                            ui.label(
+                                RichText::new("● Active")
+                                    .strong()
+                                    .color(theme::SUCCESS),
+                            );
+                        } else if self.installed {
+                            if ui.button("Remove").clicked() {
+                                action = 4;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Load Model").color(theme::SIDEBAR_TEXT),
+                                    )
+                                    .fill(theme::SIDEBAR_BG),
+                                )
+                                .clicked()
+                            {
+                                action = 3;
+                            }
+                        } else if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Download").color(theme::SIDEBAR_TEXT),
+                                )
+                                .fill(theme::SIDEBAR_BG),
+                            )
+                            .clicked()
+                        {
+                            action = 1;
                         }
                     });
                 });
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(
-                        "Hybrid uses zero-alloc rules for obvious extensions and invokes AI only on ambiguous documents and generic filenames.",
-                    )
-                    .size(10.5)
-                    .color(theme::TEXT_MUTED),
-                );
+
+                if is_downloading {
+                    if let Some(p) = &self.download_progress {
+                        let frac = if p.total > 0 {
+                            (p.downloaded as f32 / p.total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .text(format!("{:.0}% · {:.1} MB/s", frac * 100.0, p.speed_mbps)),
+                        );
+                    }
+                }
+                ui.add_space(8.0);
+                let ai_ready = self.active_model_id.is_some();
+                ui.horizontal(|ui| {
+                    ui.add_enabled(
+                        ai_ready,
+                        egui::Checkbox::new(&mut self.options.ai_enabled, "Enable AI subfolder sorting"),
+                    );
+                    ui.add_enabled(
+                        ai_ready && self.options.ai_enabled,
+                        egui::Checkbox::new(&mut self.options.ai_classify_all, "Classify all files"),
+                    );
+                });
             });
+
+        match action {
+            1 => self.start_download(spec),
+            2 => self.cancel_download(),
+            3 => self.activate_model(spec),
+            4 => self.delete_model(spec),
+            _ => {}
+        }
     }
 }
 
@@ -1183,146 +1537,24 @@ fn model_name(id: &str) -> &'static str {
     ai::find_model(id).map(|m| m.display_name).unwrap_or("Model")
 }
 
-fn format_plan_lines(root: &Path, plan: &SortPlan) -> Vec<(bool, String)> {
-    let mut lines = Vec::new();
-    let mut header = format!(
-        "{} move(s) -> {} folder(s)",
-        plan.moves.len(),
-        plan.category_counts.len()
-    );
-    if plan.skipped_project_dirs > 0 {
-        header.push_str(&format!(
-            "  ·  skipped {} project/game dir(s)",
-            plan.skipped_project_dirs
-        ));
-    }
-    lines.push((true, header));
-
-    if !plan.skipped_project_names.is_empty() {
-        let sample = plan.skipped_project_names.iter().take(6).cloned().collect::<Vec<_>>().join(", ");
-        let more = if plan.skipped_project_dirs > 6 { ", ..." } else { "" };
-        lines.push((true, format!("Protected: {sample}{more}")));
-    }
-
-    for mv in plan.moves.iter().take(MAX_PREVIEW_LINES) {
-        let from = mv.source.strip_prefix(root).unwrap_or(&mv.source).display();
-        let to = mv
-            .destination
-            .strip_prefix(root)
-            .unwrap_or(&mv.destination)
-            .display();
-        let tag = if mv.ai_used { "[AI] " } else { "" };
-        lines.push((false, format!("{tag}{from}  ->  {to}")));
-    }
-
-    if plan.moves.len() > MAX_PREVIEW_LINES {
-        lines.push((
-            true,
-            format!("... {} more file(s)", plan.moves.len() - MAX_PREVIEW_LINES),
-        ));
-    }
-    lines
-}
-
 impl eframe::App for FileSorterApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_worker(ctx);
-
+        let full = ctx.screen_rect();
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(theme::BG_BASE).inner_margin(20.0))
+            .frame(egui::Frame::NONE.fill(theme::CANVAS_BG))
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
-
-                // Clean top header with subtle segmented view switcher
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("File Sorter")
-                            .size(17.5)
-                            .strong()
-                            .color(theme::TEXT_PRIMARY),
-                    );
-                    ui.add_space(6.0);
-                    let dot_color = if self.busy || self.downloading_id.is_some() {
-                        theme::WARN
-                    } else if self.active_model_id.is_some() {
-                        theme::SUCCESS
-                    } else {
-                        theme::TEXT_MUTED
-                    };
-                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover());
-                    ui.painter().circle_filled(dot_rect.center(), 3.5, dot_color);
-                    ui.label(
-                        RichText::new(&self.status)
-                            .size(11.5)
-                            .color(theme::TEXT_SECONDARY),
-                    );
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let tab_wrap = egui::Frame::NONE
-                            .fill(theme::BG_SURFACE)
-                            .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                            .corner_radius(CornerRadius::same(7))
-                            .inner_margin(Margin::same(3));
-                        tab_wrap.show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            let models_label = if self.active_model_id.is_some() {
-                                "Models ●"
-                            } else {
-                                "Models"
-                            };
-                            let m_sel = self.tab == ActiveTab::Models;
-                            let m_btn = egui::Button::new(
-                                RichText::new(models_label)
-                                    .size(11.5)
-                                    .color(if m_sel {
-                                        theme::TEXT_PRIMARY
-                                    } else {
-                                        theme::TEXT_SECONDARY
-                                    }),
-                            )
-                            .fill(if m_sel {
-                                theme::BG_HOVER
-                            } else {
-                                egui::Color32::TRANSPARENT
-                            })
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(5))
-                            .min_size(Vec2::new(66.0, 22.0));
-                            if ui.add(m_btn).clicked() {
-                                self.tab = ActiveTab::Models;
-                            }
-
-                            let s_sel = self.tab == ActiveTab::Sort;
-                            let s_btn = egui::Button::new(
-                                RichText::new("Sort")
-                                    .size(11.5)
-                                    .color(if s_sel {
-                                        theme::TEXT_PRIMARY
-                                    } else {
-                                        theme::TEXT_SECONDARY
-                                    }),
-                            )
-                            .fill(if s_sel {
-                                theme::BG_HOVER
-                            } else {
-                                egui::Color32::TRANSPARENT
-                            })
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(5))
-                            .min_size(Vec2::new(54.0, 22.0));
-                            if ui.add(s_btn).clicked() {
-                                self.tab = ActiveTab::Sort;
-                            }
-                        });
-                    });
-                });
-
-                ui.add_space(2.0);
-
-                match self.tab {
-                    ActiveTab::Sort => self.render_sort_tab(ui),
-                    ActiveTab::Models => self.render_models_tab(ui),
-                }
+                let sidebar_w = 196.0;
+                let sidebar_rect = Rect::from_min_max(
+                    full.min,
+                    Pos2::new(full.left() + sidebar_w, full.bottom()),
+                );
+                let main_rect = Rect::from_min_max(
+                    Pos2::new(full.left() + sidebar_w, full.top()),
+                    full.max,
+                );
+                self.render_sidebar(ui, sidebar_rect);
+                self.render_main(ui, main_rect);
             });
     }
 }

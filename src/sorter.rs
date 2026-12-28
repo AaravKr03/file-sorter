@@ -1,10 +1,11 @@
 use crate::ai::LocalAiEngine;
-use chrono::{DateTime, Local};
+use crate::media_meta;
+use chrono::{DateTime, Datelike, Local};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
@@ -13,15 +14,17 @@ pub const UNDO_FILE_NAME: &str = ".file-sorter-undo.json";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SortMode {
     CategoryAndExtension,
-    CategoryAndDate,
     CategoryOnly,
+    DeviceYearMonth,
+    CategoryAndDate,
     YearMonth,
 }
 
 impl SortMode {
-    pub const ALL: [SortMode; 4] = [
+    pub const ALL: [SortMode; 5] = [
         SortMode::CategoryAndExtension,
         SortMode::CategoryOnly,
+        SortMode::DeviceYearMonth,
         SortMode::CategoryAndDate,
         SortMode::YearMonth,
     ];
@@ -30,6 +33,7 @@ impl SortMode {
         match self {
             SortMode::CategoryAndExtension => "Category / Ext",
             SortMode::CategoryOnly => "Category (No Ext)",
+            SortMode::DeviceYearMonth => "Device / Year / Month",
             SortMode::CategoryAndDate => "Category / Date",
             SortMode::YearMonth => "Year / Month",
         }
@@ -38,8 +42,9 @@ impl SortMode {
     pub fn example(self) -> &'static str {
         match self {
             SortMode::CategoryAndExtension => "Images\\JPG\\photo.jpg",
-            SortMode::CategoryAndDate => "Images\\2026\\12-December\\photo.jpg",
             SortMode::CategoryOnly => "Images\\photo.jpg",
+            SortMode::DeviceYearMonth => "Images\\Apple iPhone 15\\2026\\12-December\\IMG.heic",
+            SortMode::CategoryAndDate => "Images\\2026\\12-December\\photo.jpg",
             SortMode::YearMonth => "2026\\12-December\\photo.jpg",
         }
     }
@@ -68,12 +73,43 @@ impl Default for SortOptions {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct PlannedMove {
     pub source: PathBuf,
     pub destination: PathBuf,
     pub category: String,
+    pub device_label: Option<String>,
+    pub size_bytes: u64,
+    pub modified: Option<SystemTime>,
     pub ai_used: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileEntrySummary {
+    pub name: String,
+    pub ext_upper: String,
+    pub category: String,
+    pub size_bytes: u64,
+    pub modified: Option<SystemTime>,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FolderSnapshot {
+    pub total_files: usize,
+    pub total_bytes: u64,
+    pub skipped_project_dirs: usize,
+    pub category_counts: FxHashMap<String, usize>,
+    pub recent_files: Vec<FileEntrySummary>,
+    pub all_files: Vec<FileEntrySummary>,
+    pub scan_ms: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DuplicateGroup {
+    pub size_bytes: u64,
+    pub paths: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -150,6 +186,7 @@ pub struct ExecutionReport {
     pub metrics: SortMetrics,
 }
 
+#[allow(dead_code)]
 impl ExecutionReport {
     pub fn sorted_categories(&self) -> Vec<(String, usize)> {
         let mut out: Vec<_> = self
@@ -434,11 +471,21 @@ fn ext_slice_lower<'a>(name_lower: &'a str) -> &'a str {
     }
 }
 
+/// Display category grouping for the dashboard's 6 visual cards & sidebar filters.
+pub fn ui_category_for_ext(ext_lower: &str) -> &'static str {
+    match ext_lower {
+        "xls" | "xlsx" | "ods" | "csv" | "numbers" => "Spreadsheets",
+        "ppt" | "pptx" | "odp" | "key" => "Presentations",
+        _ => categorize_extension_bytes(ext_lower.as_bytes()),
+    }
+}
+
 /// Raw entry produced by the ultra-fast single-pass directory scanner.
 struct RawFileEntry {
     path: PathBuf,
     file_name: String,
     ext_lower: String,
+    size_bytes: u64,
     modified: Option<SystemTime>,
 }
 
@@ -468,7 +515,9 @@ impl ScanResult {
 /// Fast single-pass directory reader using Win32 `FindFirstFileExW` with
 /// `FindExInfoBasic` and `FIND_FIRST_EX_LARGE_FETCH` on Windows.
 #[cfg(windows)]
-fn read_dir_entries_fast(dir: &Path) -> Result<Vec<(String, bool, bool, Option<SystemTime>)>, ()> {
+fn read_dir_entries_fast(
+    dir: &Path,
+) -> Result<Vec<(String, bool, bool, u64, Option<SystemTime>)>, ()> {
     use std::ffi::OsString;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -504,7 +553,6 @@ fn read_dir_entries_fast(dir: &Path) -> Result<Vec<(String, bool, bool, Option<S
 
     let mut out = Vec::with_capacity(64);
     loop {
-        // Compute UTF-16 string length up to NUL terminator.
         let len = data
             .cFileName
             .iter()
@@ -512,7 +560,6 @@ fn read_dir_entries_fast(dir: &Path) -> Result<Vec<(String, bool, bool, Option<S
             .unwrap_or(data.cFileName.len());
         let slice = &data.cFileName[..len];
 
-        // Skip "." and ".." without allocation.
         let is_dot = (len == 1 && slice[0] == b'.' as u16)
             || (len == 2 && slice[0] == b'.' as u16 && slice[1] == b'.' as u16);
 
@@ -523,11 +570,12 @@ fn read_dir_entries_fast(dir: &Path) -> Result<Vec<(String, bool, bool, Option<S
             let skip_attr = (attrs
                 & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_REPARSE_POINT))
                 != 0;
+            let size_bytes = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
             let modified = filetime_to_systemtime(
                 data.ftLastWriteTime.dwLowDateTime,
                 data.ftLastWriteTime.dwHighDateTime,
             );
-            out.push((name, is_dir, skip_attr, modified));
+            out.push((name, is_dir, skip_attr, size_bytes, modified));
         }
 
         let ok = unsafe { FindNextFileW(handle, &mut data) };
@@ -554,14 +602,18 @@ fn filetime_to_systemtime(low: u32, high: u32) -> Option<SystemTime> {
 }
 
 #[cfg(not(windows))]
-fn read_dir_entries_fast(dir: &Path) -> Result<Vec<(String, bool, bool, Option<SystemTime>)>, ()> {
+fn read_dir_entries_fast(
+    dir: &Path,
+) -> Result<Vec<(String, bool, bool, u64, Option<SystemTime>)>, ()> {
     let entries = fs::read_dir(dir).map_err(|_| ())?;
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Ok(ft) = entry.file_type() else { continue };
-        let modified = entry.metadata().ok().and_then(|m| m.modified().ok());
-        out.push((name, ft.is_dir(), ft.is_symlink(), modified));
+        let meta = entry.metadata().ok();
+        let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modified = meta.and_then(|m| m.modified().ok());
+        out.push((name, ft.is_dir(), ft.is_symlink(), size_bytes, modified));
     }
     Ok(out)
 }
@@ -586,11 +638,11 @@ fn scan_dir_parallel(
     };
 
     // Lowercase each entry name ONCE so marker detection and file classification share zero extra allocs.
-    let lowered: Vec<(String, String, bool, bool, Option<SystemTime>)> = entries
+    let lowered: Vec<(String, String, bool, bool, u64, Option<SystemTime>)> = entries
         .into_iter()
-        .map(|(name, is_dir, skip_attr, modified)| {
+        .map(|(name, is_dir, skip_attr, size_bytes, modified)| {
             let lower = name.to_ascii_lowercase();
-            (name, lower, is_dir, skip_attr, modified)
+            (name, lower, is_dir, skip_attr, size_bytes, modified)
         })
         .collect();
 
@@ -601,7 +653,7 @@ fn scan_dir_parallel(
         let mut has_app_subdir = false;
         let mut is_project = false;
 
-        for (_name, lower, is_dir, _skip_attr, _modified) in &lowered {
+        for (_name, lower, is_dir, _skip_attr, _size_bytes, _modified) in &lowered {
             if is_project_marker_name_lower(lower) {
                 is_project = true;
                 break;
@@ -651,7 +703,7 @@ fn scan_dir_parallel(
     let mut subdirs = Vec::new();
     result.files.reserve(lowered.len());
 
-    for (name, lower, is_dir, skip_attr, modified) in lowered {
+    for (name, lower, is_dir, skip_attr, size_bytes, modified) in lowered {
         if skip_attr {
             result.skipped_protected += 1;
             continue;
@@ -697,6 +749,7 @@ fn scan_dir_parallel(
             path,
             file_name: name,
             ext_lower,
+            size_bytes,
             modified,
         });
     }
@@ -758,6 +811,16 @@ fn month_folder_name(month: u32) -> &'static str {
     }
 }
 
+fn year_month_from_time(modified: Option<SystemTime>) -> (String, &'static str) {
+    match modified {
+        Some(time) => {
+            let dt: DateTime<Local> = time.into();
+            (dt.year().to_string(), month_folder_name(dt.month()))
+        }
+        None => ("Unknown Year".to_string(), "00-Unknown"),
+    }
+}
+
 fn destination_dir(
     root: &Path,
     ext_lower: &str,
@@ -767,16 +830,7 @@ fn destination_dir(
     let category = categorize_extension_bytes(ext_lower.as_bytes()).to_string();
 
     let (year, month) = if matches!(mode, SortMode::CategoryAndDate | SortMode::YearMonth) {
-        match modified {
-            Some(time) => {
-                let dt: DateTime<Local> = time.into();
-                (
-                    dt.format("%Y").to_string(),
-                    month_folder_name(dt.format("%m").to_string().parse().unwrap_or(0)),
-                )
-            }
-            None => ("Unknown Year".to_string(), "00-Unknown"),
-        }
+        year_month_from_time(modified)
     } else {
         (String::new(), "")
     };
@@ -790,7 +844,9 @@ fn destination_dir(
             };
             root.join(&category).join(sub)
         }
-        SortMode::CategoryAndDate => root.join(&category).join(year).join(month),
+        SortMode::CategoryAndDate | SortMode::DeviceYearMonth => {
+            root.join(&category).join(year).join(month)
+        }
         SortMode::CategoryOnly => root.join(&category),
         SortMode::YearMonth => root.join(year).join(month),
     };
@@ -828,7 +884,7 @@ fn unique_destination_indexed(
         let mut set = FxHashSet::default();
         if let Ok(entries) = read_dir_entries_fast(dir) {
             set.reserve(entries.len());
-            for (name, _, _, _) in entries {
+            for (name, _, _, _, _) in entries {
                 set.insert(name.to_ascii_lowercase());
             }
         }
@@ -920,15 +976,49 @@ pub fn build_plan_with_ai(
         ..Default::default()
     };
 
+    // For DeviceYearMonth mode, extract photo/video EXIF & MP4/MOV metadata in parallel!
+    let device_meta: Option<Vec<media_meta::MediaMetadata>> =
+        if options.mode == SortMode::DeviceYearMonth {
+            Some(
+                scanned
+                    .files
+                    .par_iter()
+                    .map(|raw| media_meta::read_media_metadata(&raw.path, &raw.ext_lower))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+
     // Pre-indexed destination directory cache eliminates per-file exists() NTFS syscalls!
     let mut dir_index: FxHashMap<PathBuf, FxHashSet<String>> = FxHashMap::default();
     let mut dest_cache: FxHashMap<(SortModeKey, String), (PathBuf, String)> = FxHashMap::default();
     let mut ai_classified = 0usize;
     let mut ai_cache_hits = 0usize;
 
-    for raw in scanned.files {
+    for (idx, raw) in scanned.files.into_iter().enumerate() {
         let mut ai_used = false;
-        let (dest_dir, category) = if options.ai_enabled && ai_engine.is_some() {
+        let mut device_label: Option<String> = None;
+        let (dest_dir, category) = if options.mode == SortMode::DeviceYearMonth {
+            let base_cat = categorize_extension_bytes(raw.ext_lower.as_bytes());
+            let meta = device_meta.as_ref().and_then(|v| v.get(idx));
+            let (year, month) = match meta.and_then(|m| m.capture_year_month) {
+                Some((y, m)) => (y.to_string(), month_folder_name(m)),
+                None => year_month_from_time(raw.modified),
+            };
+            if matches!(base_cat, "Images" | "Videos") {
+                let device = meta
+                    .and_then(|m| m.device_name.as_deref())
+                    .unwrap_or("Unknown Device");
+                device_label = Some(device.to_string());
+                (
+                    root.join(base_cat).join(device).join(year).join(month),
+                    base_cat.to_string(),
+                )
+            } else {
+                (root.join(base_cat).join(year).join(month), base_cat.to_string())
+            }
+        } else if options.ai_enabled && ai_engine.is_some() {
             let should_ai = options.ai_classify_all
                 || crate::ai::is_ambiguous_file(&raw.file_name, &raw.ext_lower);
             if should_ai {
@@ -968,6 +1058,9 @@ pub fn build_plan_with_ai(
             source: raw.path,
             destination,
             category,
+            device_label,
+            size_bytes: raw.size_bytes,
+            modified: raw.modified,
             ai_used,
         });
     }
@@ -1241,7 +1334,7 @@ fn collect_dirs_for_cleanup(
         return;
     };
     if depth > 0 && skip_project_and_app_folders {
-        for (name, is_dir, _, _) in &entries {
+        for (name, is_dir, _, _, _) in &entries {
             let lower = name.to_ascii_lowercase();
             if is_project_marker_name_lower(&lower) || (*is_dir && lower.ends_with("_data")) {
                 return;
@@ -1249,7 +1342,7 @@ fn collect_dirs_for_cleanup(
         }
     }
 
-    for (name, is_dir, skip_attr, _) in entries {
+    for (name, is_dir, skip_attr, _, _) in entries {
         if !is_dir || skip_attr {
             continue;
         }
@@ -1260,6 +1353,166 @@ fn collect_dirs_for_cleanup(
         let sub = dir.join(name);
         collect_dirs_for_cleanup(root, &sub, depth + 1, skip_project_and_app_folders, out);
         out.push(sub);
+    }
+}
+
+/// Builds a fast read-only snapshot of a folder for the terracotta dashboard cards & Recent Files table.
+pub fn scan_snapshot(root: &Path, options: &SortOptions) -> Result<FolderSnapshot, String> {
+    if !root.is_dir() {
+        return Err("Selected path is not a folder or drive.".to_string());
+    }
+    let t0 = Instant::now();
+    let current_exe = std::env::current_exe().ok();
+    let exe_lower = current_exe
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_ascii_lowercase());
+    let exe_name_lower = current_exe
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().to_ascii_lowercase());
+
+    let scanned = scan_dir_parallel(
+        root,
+        root,
+        0,
+        options,
+        exe_name_lower.as_deref(),
+        exe_lower.as_deref(),
+    );
+
+    let mut snap = FolderSnapshot {
+        total_files: scanned.files.len(),
+        skipped_project_dirs: scanned.skipped_project_dirs,
+        ..Default::default()
+    };
+
+    let mut all_files = Vec::with_capacity(scanned.files.len());
+    for raw in scanned.files {
+        snap.total_bytes += raw.size_bytes;
+        let cat = ui_category_for_ext(&raw.ext_lower).to_string();
+        *snap.category_counts.entry(cat.clone()).or_insert(0) += 1;
+        all_files.push(FileEntrySummary {
+            name: raw.file_name,
+            ext_upper: if raw.ext_lower.is_empty() {
+                "FILE".to_string()
+            } else {
+                raw.ext_lower.to_ascii_uppercase()
+            },
+            category: cat,
+            size_bytes: raw.size_bytes,
+            modified: raw.modified,
+            path: raw.path,
+        });
+    }
+
+    all_files.sort_by(|a, b| b.modified.cmp(&a.modified));
+    snap.recent_files = all_files.iter().take(120).cloned().collect();
+    snap.all_files = all_files;
+    snap.scan_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    Ok(snap)
+}
+
+/// Finds exact duplicate files using size bucketing + full content hash (never modifies or deletes files).
+pub fn find_duplicates(root: &Path, options: &SortOptions) -> Result<Vec<DuplicateGroup>, String> {
+    let snap = scan_snapshot(root, options)?;
+    let mut by_size: FxHashMap<u64, Vec<PathBuf>> = FxHashMap::default();
+    for f in snap.all_files {
+        if f.size_bytes > 0 {
+            by_size.entry(f.size_bytes).or_default().push(f.path);
+        }
+    }
+
+    let candidate_buckets: Vec<(u64, Vec<PathBuf>)> = by_size
+        .into_iter()
+        .filter(|(_, paths)| paths.len() >= 2)
+        .collect();
+
+    let groups: Vec<DuplicateGroup> = candidate_buckets
+        .into_par_iter()
+        .flat_map(|(size_bytes, paths)| {
+            let mut by_hash: FxHashMap<u64, Vec<PathBuf>> = FxHashMap::default();
+            for p in paths {
+                if let Some(h) = fast_file_hash(&p) {
+                    by_hash.entry(h).or_default().push(p);
+                }
+            }
+            by_hash
+                .into_values()
+                .filter(|g| g.len() >= 2)
+                .map(|paths| DuplicateGroup { size_bytes, paths })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    let mut out = groups;
+    out.sort_by_key(|g| std::cmp::Reverse(g.size_bytes * (g.paths.len() as u64 - 1)));
+    Ok(out)
+}
+
+fn fast_file_hash(path: &Path) -> Option<u64> {
+    let mut f = File::open(path).ok()?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut h: u64 = 0xcbf29ce484222325;
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    Some(h)
+}
+
+/// Returns top `limit` largest files inside `root` (respecting safety skips).
+pub fn find_large_files(
+    root: &Path,
+    options: &SortOptions,
+    limit: usize,
+) -> Result<Vec<FileEntrySummary>, String> {
+    let mut snap = scan_snapshot(root, options)?;
+    snap.all_files.sort_by_key(|f| std::cmp::Reverse(f.size_bytes));
+    snap.all_files.truncate(limit);
+    Ok(snap.all_files)
+}
+
+/// Safely creates a new subfolder inside `root`, rejecting path traversal and invalid chars.
+pub fn create_subfolder(root: &Path, raw_name: &str) -> Result<PathBuf, String> {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() || trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') {
+        return Err("Enter a valid folder name.".to_string());
+    }
+    let clean = sanitize_segment(trimmed);
+    let dest = root.join(clean);
+    fs::create_dir_all(&dest).map_err(|e| format!("Could not create folder: {e}"))?;
+    Ok(dest)
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn format_modified(time: Option<SystemTime>) -> String {
+    match time {
+        Some(t) => {
+            let dt: DateTime<Local> = t.into();
+            dt.format("%b %d, %Y · %H:%M").to_string()
+        }
+        None => "—".to_string(),
     }
 }
 
@@ -1581,6 +1834,53 @@ mod tests {
         assert_eq!(plan_ym.moves.len(), 1);
         let rel_ym = plan_ym.moves[0].destination.strip_prefix(&dir).unwrap();
         assert_eq!(rel_ym.components().count(), 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_duplicates_and_large_files_safely() {
+        let dir = make_temp_dir("dup_large");
+        fs::write(dir.join("a.bin"), b"identical-content").unwrap();
+        fs::write(dir.join("b.bin"), b"identical-content").unwrap();
+        fs::write(dir.join("c.bin"), b"different-content").unwrap();
+        fs::write(dir.join("big.dat"), vec![1u8; 2048]).unwrap();
+
+        let opts = SortOptions::default();
+        let dups = find_duplicates(&dir, &opts).unwrap();
+        assert_eq!(dups.len(), 1);
+        assert_eq!(dups[0].paths.len(), 2);
+
+        let large = find_large_files(&dir, &opts, 2).unwrap();
+        assert_eq!(large[0].name, "big.dat");
+        assert_eq!(large[0].size_bytes, 2048);
+
+        let created = create_subfolder(&dir, "New Organized").unwrap();
+        assert!(created.is_dir());
+        assert!(create_subfolder(&dir, "../escape").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builds_device_year_month_fallback_path() {
+        let dir = make_temp_dir("device_ym");
+        fs::write(dir.join("shot.jpg"), b"not-a-real-jpeg").unwrap();
+
+        let opts = SortOptions {
+            mode: SortMode::DeviceYearMonth,
+            ..Default::default()
+        };
+        let plan = build_plan(&dir, &opts).unwrap();
+        assert_eq!(plan.moves.len(), 1);
+        let rel = plan.moves[0].destination.strip_prefix(&dir).unwrap();
+        let comps: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(comps[0], "Images");
+        assert_eq!(comps[1], "Unknown Device");
+        assert_eq!(comps.len(), 5); // Images / Unknown Device / YYYY / MM-Month / shot.jpg
 
         let _ = fs::remove_dir_all(&dir);
     }

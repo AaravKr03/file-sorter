@@ -1,0 +1,6 @@
+<resources>
+    <style name="Theme.FileSorter" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">#CC6445</item>
+        <item name="android:navigationBarColor">#FDF2EA</item>
+    </style>
+</resources>

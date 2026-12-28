@@ -2,6 +2,11 @@
 *.part
 .file-sorter-undo.json
 file-sorter.exe
+*.apk
 *.log
 .DS_Store
 Thumbs.db
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
