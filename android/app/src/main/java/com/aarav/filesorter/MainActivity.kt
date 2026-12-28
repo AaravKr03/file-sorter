@@ -78,6 +78,7 @@ private fun FileSorterScreen() {
     var selectedRoot by remember { mutableStateOf(rootPresets.first().second) }
     var activeView by remember { mutableStateOf(MobileView.Home) }
     var sortMode by remember { mutableStateOf(SortMode.CATEGORY_EXT) }
+    var groupByDevice by remember { mutableStateOf(true) }
     var includeSubfolders by remember { mutableStateOf(false) }
     var skipProjects by remember { mutableStateOf(true) }
     var search by remember { mutableStateOf("") }
@@ -235,7 +236,7 @@ private fun FileSorterScreen() {
                         scope.launch {
                             busy = true
                             val moved = withContext(Dispatchers.IO) {
-                                val (moves, _) = SorterEngine.buildPlan(selectedRoot, sortMode, includeSubfolders, skipProjects)
+                                val (moves, _) = SorterEngine.buildPlan(selectedRoot, sortMode, includeSubfolders, skipProjects, groupByDevice)
                                 SorterEngine.executePlan(selectedRoot, moves)
                             }
                             totalOrganized += moved
@@ -244,15 +245,14 @@ private fun FileSorterScreen() {
                             refresh()
                         }
                     }
-                    QuickActionCard("By Device", "Photos & videos", Modifier.weight(1f)) {
-                        sortMode = SortMode.DEVICE_YEAR_MONTH
+                    QuickActionCard("Preview", "Inspect moves", Modifier.weight(1f)) {
                         scope.launch {
                             busy = true
                             val (moves, _) = withContext(Dispatchers.IO) {
-                                SorterEngine.buildPlan(selectedRoot, SortMode.DEVICE_YEAR_MONTH, includeSubfolders, skipProjects)
+                                SorterEngine.buildPlan(selectedRoot, sortMode, includeSubfolders, skipProjects, groupByDevice)
                             }
                             previewMoves = moves
-                            status = "Preview: ${moves.size} file(s) by Device/Year/Month"
+                            status = "Preview: ${moves.size} file(s)"
                             activeView = MobileView.Preview
                             busy = false
                         }
@@ -292,6 +292,11 @@ private fun FileSorterScreen() {
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
+                    FilterChip(
+                        selected = groupByDevice,
+                        onClick = { groupByDevice = !groupByDevice },
+                        label = { Text("By device", fontSize = 11.sp) }
+                    )
                     FilterChip(
                         selected = includeSubfolders,
                         onClick = { includeSubfolders = !includeSubfolders; refresh() },

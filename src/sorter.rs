@@ -15,16 +15,14 @@ pub const UNDO_FILE_NAME: &str = ".file-sorter-undo.json";
 pub enum SortMode {
     CategoryAndExtension,
     CategoryOnly,
-    DeviceYearMonth,
     CategoryAndDate,
     YearMonth,
 }
 
 impl SortMode {
-    pub const ALL: [SortMode; 5] = [
+    pub const ALL: [SortMode; 4] = [
         SortMode::CategoryAndExtension,
         SortMode::CategoryOnly,
-        SortMode::DeviceYearMonth,
         SortMode::CategoryAndDate,
         SortMode::YearMonth,
     ];
@@ -33,7 +31,6 @@ impl SortMode {
         match self {
             SortMode::CategoryAndExtension => "Category / Ext",
             SortMode::CategoryOnly => "Category (No Ext)",
-            SortMode::DeviceYearMonth => "Device / Year / Month",
             SortMode::CategoryAndDate => "Category / Date",
             SortMode::YearMonth => "Year / Month",
         }
@@ -43,8 +40,19 @@ impl SortMode {
         match self {
             SortMode::CategoryAndExtension => "Images\\JPG\\photo.jpg",
             SortMode::CategoryOnly => "Images\\photo.jpg",
-            SortMode::DeviceYearMonth => "Images\\Apple iPhone 15\\2026\\12-December\\IMG.heic",
             SortMode::CategoryAndDate => "Images\\2026\\12-December\\photo.jpg",
+            SortMode::YearMonth => "2026\\12-December\\photo.jpg",
+        }
+    }
+
+    pub fn example_with_device(self, by_device: bool) -> &'static str {
+        if !by_device {
+            return self.example();
+        }
+        match self {
+            SortMode::CategoryAndExtension => "Images\\iPhone 15\\2026\\12-December\\JPG\\IMG.jpg",
+            SortMode::CategoryOnly => "Images\\iPhone 15\\2026\\12-December\\IMG.jpg",
+            SortMode::CategoryAndDate => "Images\\iPhone 15\\2026\\12-December\\IMG.jpg",
             SortMode::YearMonth => "2026\\12-December\\photo.jpg",
         }
     }
@@ -53,6 +61,7 @@ impl SortMode {
 #[derive(Debug, Clone)]
 pub struct SortOptions {
     pub mode: SortMode,
+    pub group_media_by_device: bool,
     pub include_subfolders: bool,
     pub remove_empty_folders: bool,
     pub skip_project_and_app_folders: bool,
@@ -64,6 +73,7 @@ impl Default for SortOptions {
     fn default() -> Self {
         Self {
             mode: SortMode::CategoryAndExtension,
+            group_media_by_device: true,
             include_subfolders: false,
             remove_empty_folders: false,
             skip_project_and_app_folders: true,
@@ -330,6 +340,9 @@ pub fn categorize_extension(ext: &str) -> &'static str {
 
 #[inline]
 fn is_protected_dir_name_lower(lower: &str) -> bool {
+    if lower.starts_with("cmake-build-") || lower.starts_with("bazel-") {
+        return true;
+    }
     matches!(
         lower,
         "$recycle.bin"
@@ -352,6 +365,38 @@ fn is_protected_dir_name_lower(lower: &str) -> bool {
             | "$windows.~ws"
             | "windows.old"
             | "target"
+            | "build"
+            | "builds"
+            | "__build__"
+            | "dist"
+            | "out"
+            | "output"
+            | "bin"
+            | "obj"
+            | "debug"
+            | "release"
+            | "x64"
+            | "x86"
+            | "arm64"
+            | "artifacts"
+            | "deriveddata"
+            | ".cxx"
+            | ".output"
+            | ".svelte-kit"
+            | ".vercel"
+            | ".cache"
+            | "vendor"
+            | "pods"
+            | "packages"
+            | "pkg"
+            | "deps"
+            | "_deps"
+            | "third_party"
+            | "intermediate"
+            | "saved"
+            | "library"
+            | "temp"
+            | "logs"
             | ".venv"
             | "venv"
             | "__pycache__"
@@ -370,6 +415,7 @@ fn is_protected_dir_name_lower(lower: &str) -> bool {
             | "games"
             | "projects"
             | "cache"
+            | "_duplicates_review"
     )
 }
 
@@ -398,11 +444,19 @@ fn is_project_marker_name_lower(lower: &str) -> bool {
             | ".hg"
             | ".svn"
             | "cargo.toml"
+            | "cargo.lock"
             | "package.json"
+            | "package-lock.json"
             | "pnpm-lock.yaml"
+            | "pnpm-workspace.yaml"
             | "yarn.lock"
             | "bun.lock"
             | "bun.lockb"
+            | "turbo.json"
+            | "nx.json"
+            | "vercel.json"
+            | "netlify.toml"
+            | "tauri.conf.json"
             | "pyproject.toml"
             | "requirements.txt"
             | "setup.py"
@@ -415,14 +469,25 @@ fn is_project_marker_name_lower(lower: &str) -> bool {
             | "build.gradle"
             | "build.gradle.kts"
             | "settings.gradle"
+            | "settings.gradle.kts"
+            | "gradlew"
+            | "gradlew.bat"
+            | "mvnw"
             | "gemfile"
+            | "gemfile.lock"
             | "composer.json"
+            | "composer.lock"
             | "pubspec.yaml"
+            | "pubspec.lock"
             | "mix.exs"
+            | "mix.lock"
             | "flake.nix"
             | "cmakelists.txt"
+            | "cmakecache.txt"
             | "meson.build"
             | "build.zig"
+            | "build.zig.zon"
+            | "platformio.ini"
             | "makefile"
             | "deno.json"
             | "tsconfig.json"
@@ -864,9 +929,7 @@ fn destination_dir(
             };
             root.join(&category).join(sub)
         }
-        SortMode::CategoryAndDate | SortMode::DeviceYearMonth => {
-            root.join(&category).join(year).join(month)
-        }
+        SortMode::CategoryAndDate => root.join(&category).join(year).join(month),
         SortMode::CategoryOnly => root.join(&category),
         SortMode::YearMonth => root.join(year).join(month),
     };
@@ -996,19 +1059,27 @@ pub fn build_plan_with_ai(
         ..Default::default()
     };
 
-    // For DeviceYearMonth mode, extract photo/video EXIF & MP4/MOV metadata in parallel!
-    let device_meta: Option<Vec<media_meta::MediaMetadata>> =
-        if options.mode == SortMode::DeviceYearMonth {
-            Some(
-                scanned
-                    .files
-                    .par_iter()
-                    .map(|raw| media_meta::read_media_metadata(&raw.path, &raw.ext_lower))
-                    .collect(),
-            )
-        } else {
-            None
-        };
+    // When group_media_by_device is ON (with Category / Ext, Category (No Ext), or Category / Date),
+    // extract photo/video EXIF & MP4/MOV metadata in parallel ONLY for Images & Videos!
+    let use_device_grouping = options.group_media_by_device && options.mode != SortMode::YearMonth;
+    let device_meta: Option<Vec<Option<media_meta::MediaMetadata>>> = if use_device_grouping {
+        Some(
+            scanned
+                .files
+                .par_iter()
+                .map(|raw| {
+                    let cat = categorize_extension_bytes(raw.ext_lower.as_bytes());
+                    if matches!(cat, "Images" | "Videos") {
+                        Some(media_meta::read_media_metadata(&raw.path, &raw.ext_lower))
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+        )
+    } else {
+        None
+    };
 
     // Pre-indexed destination directory cache eliminates per-file exists() NTFS syscalls!
     let mut dir_index: FxHashMap<PathBuf, FxHashSet<String>> = FxHashMap::default();
@@ -1019,25 +1090,31 @@ pub fn build_plan_with_ai(
     for (idx, raw) in scanned.files.into_iter().enumerate() {
         let mut ai_used = false;
         let mut device_label: Option<String> = None;
-        let (dest_dir, category) = if options.mode == SortMode::DeviceYearMonth {
-            let base_cat = categorize_extension_bytes(raw.ext_lower.as_bytes());
-            let meta = device_meta.as_ref().and_then(|v| v.get(idx));
+        let base_cat = categorize_extension_bytes(raw.ext_lower.as_bytes());
+
+        let (dest_dir, category) = if use_device_grouping && matches!(base_cat, "Images" | "Videos")
+        {
+            let meta = device_meta.as_ref().and_then(|v| v.get(idx)).and_then(|o| o.as_ref());
+            let device = meta
+                .and_then(|m| m.device_name.as_deref())
+                .unwrap_or("Unknown Device");
             let (year, month) = match meta.and_then(|m| m.capture_year_month) {
                 Some((y, m)) => (y.to_string(), month_folder_name(m)),
                 None => year_month_from_time(raw.modified),
             };
-            if matches!(base_cat, "Images" | "Videos") {
-                let device = meta
-                    .and_then(|m| m.device_name.as_deref())
-                    .unwrap_or("Unknown Device");
-                device_label = Some(device.to_string());
-                (
-                    root.join(base_cat).join(device).join(year).join(month),
-                    base_cat.to_string(),
-                )
+            device_label = Some(device.to_string());
+            let base = root.join(base_cat).join(device).join(year).join(month);
+            let dir = if options.mode == SortMode::CategoryAndExtension {
+                let sub = if raw.ext_lower.is_empty() {
+                    "No Extension".to_string()
+                } else {
+                    sanitize_segment(&raw.ext_lower.to_ascii_uppercase())
+                };
+                base.join(sub)
             } else {
-                (root.join(base_cat).join(year).join(month), base_cat.to_string())
-            }
+                base
+            };
+            (dir, base_cat.to_string())
         } else if options.ai_enabled && ai_engine.is_some() {
             let should_ai = options.ai_classify_all
                 || crate::ai::is_ambiguous_file(&raw.file_name, &raw.ext_lower);
@@ -1354,9 +1431,36 @@ fn collect_dirs_for_cleanup(
         return;
     };
     if depth > 0 && skip_project_and_app_folders {
+        let mut has_exe = false;
+        let mut has_app_companion = false;
+        let mut has_app_subdir = false;
         for (name, is_dir, _, _, _) in &entries {
             let lower = name.to_ascii_lowercase();
-            if is_project_marker_name_lower(&lower) || (*is_dir && lower.ends_with("_data")) {
+            if is_project_marker_name_lower(&lower) {
+                return;
+            }
+            if *is_dir {
+                if lower.ends_with("_data") {
+                    return;
+                }
+                if is_app_bundle_subdir_lower(&lower) {
+                    has_app_subdir = true;
+                }
+            } else {
+                if lower.ends_with(".exe.config") {
+                    return;
+                }
+                let ext = ext_slice_lower(&lower);
+                if is_project_ext_lower(ext.as_bytes()) {
+                    return;
+                }
+                if ext == "exe" {
+                    has_exe = true;
+                } else if matches!(ext, "dll" | "pck" | "pak" | "asar") {
+                    has_app_companion = true;
+                }
+            }
+            if has_exe && (has_app_companion || has_app_subdir) {
                 return;
             }
         }
@@ -1996,6 +2100,7 @@ mod tests {
 
         let opts = SortOptions {
             mode: SortMode::CategoryAndExtension,
+            group_media_by_device: false,
             ..Default::default()
         };
 
@@ -2085,6 +2190,7 @@ mod tests {
             include_subfolders: true,
             remove_empty_folders: true,
             skip_project_and_app_folders: true,
+            group_media_by_device: false,
             ..Default::default()
         };
         let plan = build_plan(&dir, &opts).unwrap();
@@ -2116,6 +2222,7 @@ mod tests {
             &dir,
             &SortOptions {
                 mode: SortMode::CategoryAndDate,
+                group_media_by_device: false,
                 ..Default::default()
             },
         )
@@ -2164,24 +2271,83 @@ mod tests {
     }
 
     #[test]
-    fn builds_device_year_month_fallback_path() {
-        let dir = make_temp_dir("device_ym");
+    fn integrates_device_year_month_into_category_and_ext() {
+        let dir = make_temp_dir("device_in_cat_ext");
         fs::write(dir.join("shot.jpg"), b"not-a-real-jpeg").unwrap();
+        fs::write(dir.join("doc.pdf"), b"pdf").unwrap();
 
         let opts = SortOptions {
-            mode: SortMode::DeviceYearMonth,
+            mode: SortMode::CategoryAndExtension,
+            group_media_by_device: true,
             ..Default::default()
         };
         let plan = build_plan(&dir, &opts).unwrap();
-        assert_eq!(plan.moves.len(), 1);
-        let rel = plan.moves[0].destination.strip_prefix(&dir).unwrap();
-        let comps: Vec<String> = rel
+        assert_eq!(plan.moves.len(), 2);
+
+        let jpg_rel = plan
+            .moves
+            .iter()
+            .find(|m| m.source.ends_with("shot.jpg"))
+            .unwrap()
+            .destination
+            .strip_prefix(&dir)
+            .unwrap();
+        let comps: Vec<String> = jpg_rel
             .components()
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect();
         assert_eq!(comps[0], "Images");
         assert_eq!(comps[1], "Unknown Device");
-        assert_eq!(comps.len(), 5); // Images / Unknown Device / YYYY / MM-Month / shot.jpg
+        assert_eq!(comps[4], "JPG");
+        assert_eq!(comps.len(), 6); // Images / Unknown Device / YYYY / MM-Month / JPG / shot.jpg
+
+        let pdf_rel = plan
+            .moves
+            .iter()
+            .find(|m| m.source.ends_with("doc.pdf"))
+            .unwrap()
+            .destination
+            .strip_prefix(&dir)
+            .unwrap();
+        assert_eq!(pdf_rel, Path::new("Documents").join("PDF").join("doc.pdf"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn protects_project_build_directories_from_sorting_and_cleanup() {
+        let dir = make_temp_dir("protect_builds");
+        fs::create_dir_all(dir.join("build")).unwrap();
+        fs::create_dir_all(dir.join("dist")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::create_dir_all(dir.join("obj")).unwrap();
+        fs::create_dir_all(dir.join("Release")).unwrap();
+        fs::create_dir_all(dir.join("cmake-build-debug")).unwrap();
+        fs::write(dir.join("build").join("artifact.exe"), b"bin").unwrap();
+        fs::write(dir.join("dist").join("bundle.js"), b"js").unwrap();
+        fs::write(dir.join("out").join("empty_keep.txt"), b"").unwrap();
+        fs::create_dir_all(dir.join("empty_build_dir")).unwrap();
+        fs::create_dir_all(dir.join("empty_build_dir").join("Debug")).unwrap();
+        fs::write(dir.join("loose.txt"), b"ok").unwrap();
+
+        let opts = SortOptions {
+            include_subfolders: true,
+            remove_empty_folders: true,
+            skip_project_and_app_folders: true,
+            group_media_by_device: false,
+            ..Default::default()
+        };
+        let plan = build_plan(&dir, &opts).unwrap();
+        assert_eq!(plan.moves.len(), 1);
+        assert!(plan.moves[0].source.ends_with("loose.txt"));
+
+        let report = execute_plan(&dir, &plan, true, true, |_, _| {});
+        assert_eq!(report.moved, 1);
+        assert!(dir.join("build").join("artifact.exe").exists());
+        assert!(dir.join("dist").join("bundle.js").exists());
+        assert!(dir.join("out").join("empty_keep.txt").exists());
+        assert!(dir.join("empty_build_dir").join("Debug").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

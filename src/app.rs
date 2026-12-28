@@ -221,8 +221,8 @@ impl FileSorterApp {
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.busy = true;
-        self.busy_label = if options.mode == SortMode::DeviceYearMonth {
-            "Reading photo/video metadata...".to_string()
+        self.busy_label = if options.group_media_by_device && options.mode != SortMode::YearMonth {
+            "Building preview (+ device EXIF)...".to_string()
         } else if options.ai_enabled && self.active_model_id.is_some() {
             "Scanning with AI...".to_string()
         } else {
@@ -230,7 +230,7 @@ impl FileSorterApp {
         };
 
         thread::spawn(move || {
-            let plan_res = if options.ai_enabled && options.mode != SortMode::DeviceYearMonth {
+            let plan_res = if options.ai_enabled {
                 if let Ok(mut guard) = loaded_ai.lock() {
                     sorter::build_plan_with_ai(&root, &options, guard.as_mut())
                 } else {
@@ -290,7 +290,7 @@ impl FileSorterApp {
         self.busy_label = "Organizing files...".to_string();
 
         thread::spawn(move || {
-            let plan = match if options.ai_enabled && options.mode != SortMode::DeviceYearMonth {
+            let plan = match if options.ai_enabled {
                 if let Ok(mut guard) = loaded_ai.lock() {
                     sorter::build_plan_with_ai(&root, &options, guard.as_mut())
                 } else {
@@ -859,6 +859,7 @@ impl FileSorterApp {
                                 }
                             });
 
+                        ui.checkbox(&mut self.options.group_media_by_device, "By device");
                         ui.checkbox(&mut self.options.include_subfolders, "Subfolders");
                         ui.checkbox(&mut self.options.skip_project_and_app_folders, "Skip projects");
                         ui.checkbox(&mut self.options.remove_empty_folders, "Clean empty");
@@ -967,10 +968,14 @@ impl FileSorterApp {
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
-                                RichText::new(self.options.mode.example())
-                                    .monospace()
-                                    .size(10.0)
-                                    .color(theme::TEXT_MUTED),
+                                RichText::new(
+                                    self.options
+                                        .mode
+                                        .example_with_device(self.options.group_media_by_device),
+                                )
+                                .monospace()
+                                .size(10.0)
+                                .color(theme::TEXT_MUTED),
                             );
                         });
                     });
@@ -983,8 +988,8 @@ impl FileSorterApp {
                             .color(theme::TEXT_PRIMARY),
                     );
                     let actions: [(&str, &str, u8); 4] = [
-                        ("Auto Sort", "Smart organize your files", 0),
-                        ("By Device", "Photos & videos by device", 1),
+                        ("Auto Sort", "Organize your files", 0),
+                        ("Preview", "Inspect moves safely", 1),
                         ("Find Duplicates", "Detect identical files", 2),
                         ("Large Files", "Inspect biggest files", 3),
                     ];
@@ -1040,7 +1045,7 @@ impl FileSorterApp {
                     });
                     match clicked_action {
                         Some(0) => self.start_sort(false, None),
-                        Some(1) => self.run_preview(Some(SortMode::DeviceYearMonth)),
+                        Some(1) => self.run_preview(None),
                         Some(2) => self.start_find_duplicates(),
                         Some(3) => self.start_find_large_files(),
                         _ => {}

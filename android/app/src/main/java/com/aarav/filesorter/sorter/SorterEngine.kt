@@ -13,7 +13,6 @@ const val UNDO_FILE_NAME = ".file-sorter-undo.json"
 enum class SortMode(val label: String, val example: String) {
     CATEGORY_EXT("Category / Ext", "Images/JPG/photo.jpg"),
     CATEGORY_ONLY("Category (No Ext)", "Images/photo.jpg"),
-    DEVICE_YEAR_MONTH("Device / Year / Month", "Images/Pixel 9/2026/12-December/photo.jpg"),
     CATEGORY_DATE("Category / Date", "Images/2026/12-December/photo.jpg"),
     YEAR_MONTH("Year / Month", "2026/12-December/photo.jpg")
 }
@@ -49,12 +48,22 @@ data class Snapshot(
 object SorterEngine {
     private val protectedDirNames = setOf(
         "android", "data", "obb", ".thumbnails", ".trashed", ".git", ".hg", ".svn",
-        "node_modules", "target", ".venv", "venv", "projects", "games", "cache"
+        "node_modules", "target", "build", "builds", "dist", "out", "output", "bin", "obj",
+        "debug", "release", "artifacts", "deriveddata", ".cxx", ".output", ".cache", "vendor",
+        "pods", "packages", "intermediate", "saved", "library", "temp", "logs", ".gradle",
+        ".venv", "venv", "__pycache__", "projects", "games", "cache", "_duplicates_review"
     )
     private val projectMarkers = setOf(
-        ".git", "cargo.toml", "package.json", "pyproject.toml", "build.gradle",
-        "build.gradle.kts", "cmakelists.txt", "go.mod", "pom.xml", "manifest.json"
+        ".git", "cargo.toml", "cargo.lock", "package.json", "package-lock.json",
+        "pnpm-lock.yaml", "yarn.lock", "pyproject.toml", "build.gradle", "build.gradle.kts",
+        "settings.gradle", "settings.gradle.kts", "gradlew", "gradlew.bat", "cmakelists.txt",
+        "go.mod", "pom.xml", "manifest.json", "build-manifest.json", "pubspec.yaml"
     )
+
+    private fun isProtectedDir(nameLower: String): Boolean =
+        nameLower in protectedDirNames ||
+            nameLower.startsWith("cmake-build-") ||
+            nameLower.startsWith("bazel-")
     private val monthNames = arrayOf(
         "00-Unknown", "01-January", "02-February", "03-March", "04-April",
         "05-May", "06-June", "07-July", "08-August", "09-September",
@@ -103,7 +112,7 @@ object SorterEngine {
                 if (entry.name.startsWith(".") || entry.name.equals(UNDO_FILE_NAME, true)) continue
                 if (entry.isDirectory) {
                     if (!includeSubfolders) continue
-                    if (entry.name.lowercase(Locale.ROOT) in protectedDirNames) {
+                    if (isProtectedDir(entry.name.lowercase(Locale.ROOT))) {
                         skippedDirs++
                         continue
                     }
@@ -147,7 +156,8 @@ object SorterEngine {
         root: File,
         mode: SortMode,
         includeSubfolders: Boolean,
-        skipProjects: Boolean
+        skipProjects: Boolean,
+        groupMediaByDevice: Boolean = true
     ): Pair<List<PlannedMove>, Int> {
         val (files, skipped) = collectFiles(root, includeSubfolders, skipProjects)
         val reserved = mutableSetOf<String>()
@@ -157,30 +167,36 @@ object SorterEngine {
             val ext = file.extension.lowercase(Locale.ROOT)
             val baseCat = baseCategoryForSort(ext)
             var deviceLabel: String? = null
+            val useDevice = groupMediaByDevice &&
+                mode != SortMode.YEAR_MONTH &&
+                (baseCat == "Images" || baseCat == "Videos")
 
-            val destDir: File = when (mode) {
-                SortMode.CATEGORY_EXT -> {
+            val destDir: File = if (useDevice) {
+                val meta = MediaMeta.readFromFile(file, ext)
+                val (y, m) = meta.yearMonth ?: yearMonthFromMillis(file.lastModified())
+                val dev = meta.deviceName ?: "Unknown Device"
+                deviceLabel = dev
+                val base = File(File(File(File(root, baseCat), dev), y.toString()), monthNames[m])
+                if (mode == SortMode.CATEGORY_EXT) {
                     val sub = if (ext.isEmpty()) "No Extension" else ext.uppercase(Locale.ROOT)
-                    File(File(root, baseCat), sub)
+                    File(base, sub)
+                } else {
+                    base
                 }
-                SortMode.CATEGORY_ONLY -> File(root, baseCat)
-                SortMode.CATEGORY_DATE -> {
-                    val (y, m) = yearMonthFromMillis(file.lastModified())
-                    File(File(File(root, baseCat), y.toString()), monthNames[m])
-                }
-                SortMode.YEAR_MONTH -> {
-                    val (y, m) = yearMonthFromMillis(file.lastModified())
-                    File(File(root, y.toString()), monthNames[m])
-                }
-                SortMode.DEVICE_YEAR_MONTH -> {
-                    val meta = MediaMeta.readFromFile(file, ext)
-                    val (y, m) = meta.yearMonth ?: yearMonthFromMillis(file.lastModified())
-                    if (baseCat == "Images" || baseCat == "Videos") {
-                        val dev = meta.deviceName ?: "Unknown Device"
-                        deviceLabel = dev
-                        File(File(File(File(root, baseCat), dev), y.toString()), monthNames[m])
-                    } else {
+            } else {
+                when (mode) {
+                    SortMode.CATEGORY_EXT -> {
+                        val sub = if (ext.isEmpty()) "No Extension" else ext.uppercase(Locale.ROOT)
+                        File(File(root, baseCat), sub)
+                    }
+                    SortMode.CATEGORY_ONLY -> File(root, baseCat)
+                    SortMode.CATEGORY_DATE -> {
+                        val (y, m) = yearMonthFromMillis(file.lastModified())
                         File(File(File(root, baseCat), y.toString()), monthNames[m])
+                    }
+                    SortMode.YEAR_MONTH -> {
+                        val (y, m) = yearMonthFromMillis(file.lastModified())
+                        File(File(root, y.toString()), monthNames[m])
                     }
                 }
             }

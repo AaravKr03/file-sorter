@@ -90,6 +90,7 @@ pub fn run_bench() {
     let total_files = create_synthetic_tree(&root);
     let opts = SortOptions {
         mode: SortMode::CategoryAndExtension,
+        group_media_by_device: false,
         include_subfolders: true,
         remove_empty_folders: true,
         skip_project_and_app_folders: true,
