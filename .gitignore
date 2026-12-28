@@ -1,0 +1,7 @@
+/target/
+*.part
+.file-sorter-undo.json
+file-sorter.exe
+*.log
+.DS_Store
+Thumbs.db

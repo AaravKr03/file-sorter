@@ -1,0 +1,30 @@
+[package]
+name = "file-sorter"
+version = "0.1.0"
+edition = "2021"
+description = "High-speed pure-Rust Windows folder and drive file sorter with local AI"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+rfd = "0.15"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rayon = "1.12"
+rustc-hash = "2.1"
+candle-core = "0.11"
+candle-transformers = "0.11"
+tokenizers = { version = "1.0", features = ["regex"] }
+ureq = { version = "3.6", default-features = false, features = ["native-tls"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Storage_FileSystem",
+    "Win32_Foundation",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
