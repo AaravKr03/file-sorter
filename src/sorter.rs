@@ -66,6 +66,7 @@ pub struct SortOptions {
     pub remove_empty_folders: bool,
     pub skip_project_and_app_folders: bool,
     pub ai_enabled: bool,
+    pub ai_auto_sort: bool,
     pub ai_classify_all: bool,
 }
 
@@ -78,6 +79,7 @@ impl Default for SortOptions {
             remove_empty_folders: false,
             skip_project_and_app_folders: true,
             ai_enabled: false,
+            ai_auto_sort: false,
             ai_classify_all: false,
         }
     }
@@ -1059,9 +1061,11 @@ pub fn build_plan_with_ai(
         ..Default::default()
     };
 
-    // When group_media_by_device is ON (with Category / Ext, Category (No Ext), or Category / Date),
+    // When group_media_by_device is ON (and NOT in AI Auto Sort mode),
     // extract photo/video EXIF & MP4/MOV metadata in parallel ONLY for Images & Videos!
-    let use_device_grouping = options.group_media_by_device && options.mode != SortMode::YearMonth;
+    let ai_auto_active = options.ai_auto_sort && ai_engine.is_some();
+    let use_device_grouping =
+        !ai_auto_active && options.group_media_by_device && options.mode != SortMode::YearMonth;
     let device_meta: Option<Vec<Option<media_meta::MediaMetadata>>> = if use_device_grouping {
         Some(
             scanned
@@ -1092,7 +1096,18 @@ pub fn build_plan_with_ai(
         let mut device_label: Option<String> = None;
         let base_cat = categorize_extension_bytes(raw.ext_lower.as_bytes());
 
-        let (dest_dir, category) = if use_device_grouping && matches!(base_cat, "Images" | "Videos")
+        let (dest_dir, category) = if ai_auto_active {
+            let engine = ai_engine.as_mut().unwrap();
+            let before_hits = engine.cache_hits;
+            let before_cls = engine.classified_count;
+            let snippet = crate::ai::read_text_snippet(&raw.path, &raw.ext_lower);
+            let (cat, sub) =
+                engine.classify_auto(&raw.file_name, &raw.ext_lower, snippet.as_deref());
+            ai_used = true;
+            ai_classified += engine.classified_count - before_cls;
+            ai_cache_hits += engine.cache_hits - before_hits;
+            (root.join(&cat).join(&sub), cat)
+        } else if use_device_grouping && matches!(base_cat, "Images" | "Videos")
         {
             let meta = device_meta.as_ref().and_then(|v| v.get(idx)).and_then(|o| o.as_ref());
             let device = meta

@@ -329,6 +329,36 @@ impl LocalAiEngine {
         parsed
     }
 
+    /// Uses the loaded LLM's own semantic knowledge (few-shot prompt) to pick clean
+    /// `Category/Subfolder` folders (e.g., `Finance/Invoices`, `Education/Notes`, `Photos/Travel`).
+    /// Applies strict quality guards so garbage echoes (`1png`, `Aadhaarpdf`, `Import Numpy`) are
+    /// rejected and cleanly fall back to deterministic rules.
+    pub fn classify_auto(
+        &mut self,
+        file_name: &str,
+        ext_lower: &str,
+        snippet: Option<&str>,
+    ) -> (String, String) {
+        let sig = format!("auto::{}", signature_key(file_name, ext_lower, snippet));
+        if let Some(cached) = self.cache.get(&sig) {
+            self.cache_hits += 1;
+            if let Some(pair) = cached {
+                return pair.clone();
+            }
+            return auto_fallback_pair(file_name, ext_lower);
+        }
+
+        let prompt = build_auto_sort_prompt(file_name, ext_lower, snippet);
+        let parsed = self
+            .generate_short(&prompt, 12)
+            .ok()
+            .and_then(|raw| validate_ai_auto_pair(&raw, ext_lower));
+
+        self.classified_count += 1;
+        self.cache.insert(sig, parsed.clone());
+        parsed.unwrap_or_else(|| auto_fallback_pair(file_name, ext_lower))
+    }
+
     fn generate_short(&mut self, prompt: &str, max_tokens: usize) -> Result<String, String> {
         let encodings = self
             .tokenizer
@@ -585,6 +615,204 @@ fn build_classification_prompt(
     )
 }
 
+fn auto_fallback_pair(file_name: &str, ext_lower: &str) -> (String, String) {
+    let base = crate::sorter::categorize_extension_bytes(ext_lower.as_bytes());
+    if let Some((cat, sub)) = smart_keyword_route(file_name, ext_lower, base) {
+        (cat.to_string(), sub.to_string())
+    } else if ext_lower.is_empty() {
+        (base.to_string(), "General".to_string())
+    } else {
+        (base.to_string(), ext_lower.to_ascii_uppercase())
+    }
+}
+
+fn build_auto_sort_prompt(file_name: &str, ext_lower: &str, snippet: Option<&str>) -> String {
+    let mut user = format!("File: {file_name}");
+    if !ext_lower.is_empty() {
+        user.push_str(&format!(" (.{ext_lower})"));
+    }
+    if let Some(s) = snippet {
+        let trimmed: String = s
+            .chars()
+            .filter(|c| !c.is_control() || *c == ' ')
+            .take(140)
+            .collect();
+        let clean = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !clean.is_empty() {
+            user.push_str(&format!("\nContent: {clean}"));
+        }
+    }
+    format!(
+        "<|im_start|>system\n\
+         Organize files using your own knowledge. Reply ONLY as Category/Subfolder (1-2 clean words each, no file extensions, no quotes).\n\
+         Examples:\n\
+         invoice_april.pdf -> Finance/Invoices\n\
+         10th_marksheet.pdf -> Education/Certificates\n\
+         resume_alex.docx -> Career/Resumes\n\
+         physics_notes.txt -> Education/Notes\n\
+         goa_beach_01.jpg -> Photos/Travel\n\
+         budget_2026.xlsx -> Finance/Budgets\n\
+         lease_agreement.pdf -> Legal/Contracts\n\
+         setup_tool.exe -> Software/Installers\n\
+         <|im_end|>\n\
+         <|im_start|>user\n\
+         {user}\n\
+         <|im_end|>\n\
+         <|im_start|>assistant\n"
+    )
+}
+
+/// Strict semantic validator for AI Auto Sort output.
+/// Allows any clean AI-chosen `Category/Subfolder` while blocking echoed filenames,
+/// jammed extensions (`aadhaarpdf`, `1png`), code fragments (`import numpy`), dates, and OS paths.
+pub fn validate_ai_auto_pair(raw: &str, ext_lower: &str) -> Option<(String, String)> {
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    if first_line.contains("..") {
+        return None;
+    }
+
+    // Strip arrow prefixes if small model echoes "foo -> Finance/Invoices"
+    let rhs = first_line
+        .rsplit("->")
+        .next()
+        .unwrap_or(first_line)
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '.' | ' ' | '-' | ':'));
+
+    let normalized = rhs.replace('\\', "/");
+    let mut raw_parts = normalized.split('/').map(str::trim).filter(|s| !s.is_empty());
+    let cat_raw = raw_parts.next()?;
+    let sub_raw = raw_parts.next().unwrap_or("General");
+
+    // Reject if model produced too many path levels (e.g. a full filesystem path)
+    if raw_parts.next().is_some() {
+        return None;
+    }
+
+    let category = clean_ai_segment(cat_raw, ext_lower)?;
+    let subfolder = clean_ai_segment(sub_raw, ext_lower).unwrap_or_else(|| "General".to_string());
+
+    if category.eq_ignore_ascii_case("none")
+        || category.eq_ignore_ascii_case("unknown")
+        || category.eq_ignore_ascii_case("category")
+        || subfolder.eq_ignore_ascii_case("subfolder")
+    {
+        return None;
+    }
+
+    Some((category, subfolder))
+}
+
+fn clean_ai_segment(raw: &str, ext_lower: &str) -> Option<String> {
+    const BLOCKED_EXACT: &[&str] = &[
+        "windows",
+        "system32",
+        "appdata",
+        "program files",
+        "programdata",
+        "users",
+        "desktop",
+        "file",
+        "files",
+        "preview",
+        "snippet",
+        "content",
+        "ext",
+        "extension",
+        "reply",
+        "output",
+        "answer",
+        "example",
+        "examples",
+        "unknown",
+        "none",
+        "misc",
+    ];
+    const BLOCKED_PREFIXES: &[&str] = &[
+        "import ",
+        "from ",
+        "def ",
+        "class ",
+        "function ",
+        "const ",
+        "let ",
+        "var ",
+        "file ",
+        "preview ",
+        "content ",
+        "received ",
+        "ext ",
+        "category ",
+    ];
+    const JAMMED_EXTS: &[&str] = &[
+        "pdf", "png", "jpg", "jpeg", "gif", "webp", "txt", "md", "doc", "docx", "xls", "xlsx",
+        "ppt", "pptx", "csv", "zip", "rar", "7z", "mp4", "mp3", "wav", "mkv", "exe", "msi",
+        "py", "js", "ts", "rs", "json", "html", "css",
+    ];
+
+    let mut cleaned = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() || c == ' ' || c == '-' || c == '&' {
+            cleaned.push(c);
+        }
+    }
+    let trimmed = cleaned.trim().trim_matches(|c: char| c == '-' || c == ' ');
+    let words: Vec<&str> = trimmed.split_whitespace().take(2).collect();
+    if words.is_empty() {
+        return None;
+    }
+    let joined = words.join(" ");
+    let lower = joined.to_ascii_lowercase();
+
+    if joined.len() < 3 || joined.len() > 24 {
+        return None;
+    }
+    // Must contain at least 3 ASCII letters (blocks "1", "2023-01-01", "12345", "1png")
+    let alpha_count = lower.bytes().filter(|b| b.is_ascii_alphabetic()).count();
+    if alpha_count < 3 {
+        return None;
+    }
+    // Reject tokens dominated by digits/dashes (dates, IDs, invoice codes)
+    let digit_count = lower.bytes().filter(|b| b.is_ascii_digit()).count();
+    if digit_count * 2 >= lower.len() {
+        return None;
+    }
+    if BLOCKED_EXACT.contains(&lower.as_str()) {
+        return None;
+    }
+    if BLOCKED_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return None;
+    }
+    // Reject jammed file extensions like "Aadhaarpdf", "File READMEmd", "1401exe"
+    if !ext_lower.is_empty() && lower.len() > ext_lower.len() && lower.ends_with(ext_lower) {
+        return None;
+    }
+    for &ext in JAMMED_EXTS {
+        if lower.len() > ext.len() + 2 && lower.ends_with(ext) {
+            let prev = lower.as_bytes()[lower.len() - ext.len() - 1];
+            if prev.is_ascii_alphanumeric() {
+                return None;
+            }
+        }
+    }
+
+    let title = words
+        .into_iter()
+        .map(|w| {
+            let mut ch = w.chars();
+            match ch.next() {
+                Some(first) => first.to_ascii_uppercase().to_string() + &ch.as_str().to_ascii_lowercase(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(title)
+}
+
 /// Strictly validates that the AI output matches one of the allowed closed subfolders.
 /// Anything else is rejected cleanly so the model can NEVER invent random folder names.
 pub fn parse_allowed_subfolder(
@@ -812,6 +1040,30 @@ mod tests {
             smart_keyword_route("wallhaven-6l7zv6_1920x1080.png", "png", "Images"),
             Some(("Images", "Wallpapers"))
         );
+    }
+
+    #[test]
+    fn validates_ai_auto_sort_and_rejects_noisy_outputs() {
+        assert_eq!(
+            validate_ai_auto_pair("Finance/Invoices\n", "pdf"),
+            Some(("Finance".to_string(), "Invoices".to_string()))
+        );
+        assert_eq!(
+            validate_ai_auto_pair("education/certificates", "pdf"),
+            Some(("Education".to_string(), "Certificates".to_string()))
+        );
+        assert_eq!(
+            validate_ai_auto_pair("goa.jpg -> Photos/Travel", "jpg"),
+            Some(("Photos".to_string(), "Travel".to_string()))
+        );
+        assert_eq!(validate_ai_auto_pair("1png", "png"), None);
+        assert_eq!(validate_ai_auto_pair("Aadhaarpdf", "pdf"), None);
+        assert_eq!(validate_ai_auto_pair("File READMEmd", "md"), None);
+        assert_eq!(validate_ai_auto_pair("Import Numpy", "py"), None);
+        assert_eq!(validate_ai_auto_pair("Received 2023-01-01", "pdf"), None);
+        assert_eq!(validate_ai_auto_pair("../../Windows/System32", "exe"), None);
+        assert_eq!(validate_ai_auto_pair("123456/789", "txt"), None);
+        assert_eq!(validate_ai_auto_pair("Category/Subfolder", "pdf"), None);
     }
 
     #[test]

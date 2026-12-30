@@ -95,6 +95,7 @@ pub fn run_bench() {
         remove_empty_folders: true,
         skip_project_and_app_folders: true,
         ai_enabled: false,
+        ai_auto_sort: false,
         ai_classify_all: false,
     };
 

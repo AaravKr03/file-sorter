@@ -221,7 +221,9 @@ impl FileSorterApp {
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.busy = true;
-        self.busy_label = if options.group_media_by_device && options.mode != SortMode::YearMonth {
+        self.busy_label = if options.ai_auto_sort && self.active_model_id.is_some() {
+            "AI Auto Sort analyzing files...".to_string()
+        } else if options.group_media_by_device && options.mode != SortMode::YearMonth {
             "Building preview (+ device EXIF)...".to_string()
         } else if options.ai_enabled && self.active_model_id.is_some() {
             "Scanning with AI...".to_string()
@@ -230,7 +232,7 @@ impl FileSorterApp {
         };
 
         thread::spawn(move || {
-            let plan_res = if options.ai_enabled {
+            let plan_res = if options.ai_enabled || options.ai_auto_sort {
                 if let Ok(mut guard) = loaded_ai.lock() {
                     sorter::build_plan_with_ai(&root, &options, guard.as_mut())
                 } else {
@@ -248,6 +250,41 @@ impl FileSorterApp {
                     let _ = tx.send(WorkerMessage::Failed(err));
                 }
             }
+        });
+    }
+
+    fn run_ai_auto_sort_preview(&mut self) {
+        if self.active_model_id.is_none() {
+            self.nav = NavView::AiModel;
+            self.status = if self.installed {
+                "Click Load Model to enable AI Auto Sort.".to_string()
+            } else {
+                "Download and load SmolLM2 360M first to use AI Auto Sort.".to_string()
+            };
+            return;
+        }
+        self.options.ai_auto_sort = true;
+        self.run_preview(None);
+    }
+
+    fn apply_preview_plan(&mut self) {
+        let (Some(root), Some(plan)) = (self.preview_root.clone(), self.preview_plan.clone()) else {
+            return;
+        };
+        if self.busy || plan.moves.is_empty() {
+            return;
+        }
+        let remove_empty = self.options.remove_empty_folders;
+        let skip_projects = self.options.skip_project_and_app_folders;
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        self.busy = true;
+        self.busy_label = "Applying planned moves...".to_string();
+
+        thread::spawn(move || {
+            let report = sorter::execute_plan(&root, &plan, remove_empty, skip_projects, |_, _| {});
+            let has_undo = sorter::has_undo_log(&root);
+            let _ = tx.send(WorkerMessage::Finished { report, has_undo });
         });
     }
 
@@ -290,7 +327,7 @@ impl FileSorterApp {
         self.busy_label = "Organizing files...".to_string();
 
         thread::spawn(move || {
-            let plan = match if options.ai_enabled {
+            let plan = match if options.ai_enabled || options.ai_auto_sort {
                 if let Ok(mut guard) = loaded_ai.lock() {
                     sorter::build_plan_with_ai(&root, &options, guard.as_mut())
                 } else {
@@ -873,6 +910,29 @@ impl FileSorterApp {
                         {
                             self.run_preview(None);
                         }
+                        let ai_btn = egui::Button::new(
+                            RichText::new("AI Auto Sort")
+                                .size(11.0)
+                                .strong()
+                                .color(if self.active_model_id.is_some() {
+                                    theme::SIDEBAR_TEXT
+                                } else {
+                                    theme::SIDEBAR_ACTIVE_FG
+                                }),
+                        )
+                        .fill(if self.active_model_id.is_some() {
+                            theme::SIDEBAR_BG
+                        } else {
+                            theme::SIDEBAR_ACTIVE_BG
+                        })
+                        .stroke(Stroke::new(1.0_f32, theme::ACCENT))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui
+                            .add_enabled(!self.busy && self.current_path().is_some(), ai_btn)
+                            .clicked()
+                        {
+                            self.run_ai_auto_sort_preview();
+                        }
                         if ui
                             .add_enabled(
                                 !self.busy && self.current_path().is_some(),
@@ -1182,12 +1242,31 @@ impl FileSorterApp {
         } else {
             "Recent Files"
         };
-        ui.label(
-            RichText::new(heading)
-                .size(13.5)
-                .strong()
-                .color(theme::TEXT_PRIMARY),
-        );
+        let mut do_apply_preview = false;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(heading)
+                    .size(13.5)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            );
+            if is_preview {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            !self.busy,
+                            egui::Button::new(
+                                RichText::new("Apply Moves").color(theme::SIDEBAR_TEXT),
+                            )
+                            .fill(theme::SIDEBAR_BG),
+                        )
+                        .clicked()
+                    {
+                        do_apply_preview = true;
+                    }
+                });
+            }
+        });
 
         let query = self.search_query.trim().to_ascii_lowercase();
 
@@ -1225,9 +1304,10 @@ impl FileSorterApp {
                                     .as_deref()
                                     .map(|d| format!("[{d}] "))
                                     .unwrap_or_default();
+                                let ai_tag = if mv.ai_used { "[AI] " } else { "" };
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(format!("{dev}{from}"))
+                                        RichText::new(format!("{ai_tag}{dev}{from}"))
                                             .size(11.0)
                                             .color(theme::TEXT_PRIMARY),
                                     )
@@ -1259,6 +1339,9 @@ impl FileSorterApp {
                                     .color(theme::TEXT_MUTED),
                             );
                         }
+                    }
+                    if do_apply_preview {
+                        self.apply_preview_plan();
                     }
                     return;
                 }
@@ -1825,15 +1908,51 @@ impl FileSorterApp {
                 }
                 ui.add_space(8.0);
                 let ai_ready = self.active_model_id.is_some();
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.add_enabled(
                         ai_ready,
-                        egui::Checkbox::new(&mut self.options.ai_enabled, "Enable AI subfolder sorting"),
+                        egui::Checkbox::new(
+                            &mut self.options.ai_auto_sort,
+                            "AI Auto Sort (AI chooses folders using its own knowledge)",
+                        ),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_enabled(
+                        ai_ready && !self.options.ai_auto_sort,
+                        egui::Checkbox::new(
+                            &mut self.options.ai_enabled,
+                            "Hybrid whitelist subfolders",
+                        ),
                     );
                     ui.add_enabled(
-                        ai_ready && self.options.ai_enabled,
+                        ai_ready && self.options.ai_enabled && !self.options.ai_auto_sort,
                         egui::Checkbox::new(&mut self.options.ai_classify_all, "Classify all files"),
                     );
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let can_preview = ai_ready && !self.busy && self.current_path().is_some();
+                    if ui
+                        .add_enabled(
+                            can_preview,
+                            egui::Button::new(
+                                RichText::new("Preview AI Auto Sort").color(theme::SIDEBAR_TEXT),
+                            )
+                            .fill(theme::SIDEBAR_BG),
+                        )
+                        .clicked()
+                    {
+                        self.options.ai_auto_sort = true;
+                        self.run_preview(None);
+                    }
+                    if !ai_ready {
+                        ui.label(
+                            RichText::new("Download & load the model above to enable AI Auto Sort.")
+                                .size(11.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    }
                 });
             });
 
