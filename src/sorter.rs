@@ -1094,12 +1094,73 @@ pub fn build_plan_with_ai(
 
     // When group_media_by_device is ON (and NOT in an AI whole-sort mode),
     // extract photo/video EXIF & MP4/MOV metadata in parallel ONLY for Images & Videos!
-    let ai_cat_only_active = options.ai_category_only && ai_engine.is_some();
-    let ai_auto_active = !ai_cat_only_active && options.ai_auto_sort && ai_engine.is_some();
-    let use_device_grouping = !ai_cat_only_active
-        && !ai_auto_active
+    let ai_cat_only_active = options.ai_category_only;
+    let ai_auto_active = !ai_cat_only_active && options.ai_auto_sort;
+    let smart_mode_active = ai_cat_only_active || ai_auto_active;
+    let use_device_grouping = !smart_mode_active
         && options.group_media_by_device
         && options.mode != SortMode::YearMonth;
+
+    // Parallel multi-signal semantic classification (ZIP peek, PDF metadata, text header, image dims)
+    // + cross-file sibling cluster stabilization. Runs ONLY in AI Category Only / AI Auto Sort modes
+    // so classic deterministic modes retain maximum 400k+ files/s planning speed!
+    let smart_preds: Option<Vec<(crate::classifier::Classification, Option<String>)>> =
+        if smart_mode_active {
+            let root_ref = root;
+            let mut raw_preds: Vec<(crate::classifier::Classification, Option<String>)> = scanned
+                .files
+                .par_iter()
+                .map(|raw| {
+                    let hints = crate::classifier::gather_signal_hints(
+                        &raw.path,
+                        &raw.file_name,
+                        &raw.ext_lower,
+                        raw.size_bytes,
+                    );
+                    let parent_name = raw
+                        .path
+                        .parent()
+                        .filter(|p| !same_path(p, root_ref))
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str());
+                    let cls = crate::classifier::classify_multi_signal(
+                        &raw.file_name,
+                        &raw.ext_lower,
+                        parent_name,
+                        raw.size_bytes,
+                        &hints,
+                    );
+                    (cls, hints.content_text)
+                })
+                .collect();
+
+            // Cross-file sibling prefix stabilization (e.g. week1/week2/week3 files in same dir).
+            let cluster_keys: Vec<(String, String)> = scanned
+                .files
+                .iter()
+                .map(|raw| {
+                    let pk = raw
+                        .path
+                        .parent()
+                        .map(|p| path_key(p))
+                        .unwrap_or_default();
+                    let stem = Path::new(&raw.file_name)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&raw.file_name)
+                        .to_string();
+                    (pk, stem)
+                })
+                .collect();
+            let mut only_cls: Vec<_> = raw_preds.iter().map(|(c, _)| c.clone()).collect();
+            crate::classifier::stabilize_cluster_predictions(&cluster_keys, &mut only_cls);
+            for (dst, src) in raw_preds.iter_mut().zip(only_cls.into_iter()) {
+                dst.0 = src;
+            }
+            Some(raw_preds)
+        } else {
+            None
+        };
     let device_meta: Option<Vec<Option<media_meta::MediaMetadata>>> = if use_device_grouping {
         Some(
             scanned
@@ -1132,37 +1193,53 @@ pub fn build_plan_with_ai(
         let mut device_label: Option<String> = None;
         let base_cat = categorize_extension_bytes(raw.ext_lower.as_bytes());
 
-        let (dest_dir, category) = if ai_cat_only_active {
-            let engine = ai_engine.as_mut().unwrap();
-            let before_hits = engine.cache_hits;
-            let before_cls = engine.classified_count;
-            let snippet = if crate::ai::should_read_snippet(&raw.file_name, &raw.ext_lower) {
-                crate::ai::read_text_snippet(&raw.path, &raw.ext_lower)
+        let (dest_dir, category) = if smart_mode_active {
+            let (mut cls, content_hint) = smart_preds
+                .as_ref()
+                .and_then(|v| v.get(idx))
+                .cloned()
+                .unwrap_or_else(|| {
+                    (
+                        crate::classifier::Classification {
+                            category: "Other",
+                            subfolder: "General",
+                            confidence: 0.2,
+                            source: crate::classifier::ClassSource::Heuristic,
+                        },
+                        None,
+                    )
+                });
+
+            if cls.confidence < 0.72 {
+                if let Some(engine) = ai_engine.as_mut() {
+                    let before_hits = engine.cache_hits;
+                    let before_cls = engine.classified_count;
+                    engine.refine_classification(
+                        &raw.file_name,
+                        &raw.ext_lower,
+                        content_hint.as_deref(),
+                        &mut cls,
+                        ai_auto_active,
+                    );
+                    ai_classified += engine.classified_count - before_cls;
+                    ai_cache_hits += engine.cache_hits - before_hits;
+                }
+            }
+
+            ai_used = matches!(
+                cls.source,
+                crate::classifier::ClassSource::SmartRule
+                    | crate::classifier::ClassSource::LocalAi
+                    | crate::classifier::ClassSource::Cluster
+            );
+            let cat = cls.category.to_string();
+            if ai_cat_only_active {
+                // Flat single-level <Category>\<file> — NO subfolder, NO extension folder!
+                (root.join(&cat), cat)
             } else {
-                None
-            };
-            let cat =
-                engine.classify_category_only(&raw.file_name, &raw.ext_lower, snippet.as_deref());
-            ai_used = true;
-            ai_classified += engine.classified_count - before_cls;
-            ai_cache_hits += engine.cache_hits - before_hits;
-            // Flat single-level <Category>\<file> — NO subfolder, NO extension folder!
-            (root.join(&cat), cat)
-        } else if ai_auto_active {
-            let engine = ai_engine.as_mut().unwrap();
-            let before_hits = engine.cache_hits;
-            let before_cls = engine.classified_count;
-            let snippet = if crate::ai::should_read_snippet(&raw.file_name, &raw.ext_lower) {
-                crate::ai::read_text_snippet(&raw.path, &raw.ext_lower)
-            } else {
-                None
-            };
-            let (cat, sub) =
-                engine.classify_auto(&raw.file_name, &raw.ext_lower, snippet.as_deref());
-            ai_used = true;
-            ai_classified += engine.classified_count - before_cls;
-            ai_cache_hits += engine.cache_hits - before_hits;
-            (root.join(&cat).join(&sub), cat)
+                // Smart 2-level <Category>\<Subfolder>\<file>
+                (root.join(&cat).join(cls.subfolder), cat)
+            }
         } else if use_device_grouping && matches!(base_cat, "Images" | "Videos")
         {
             let meta = device_meta.as_ref().and_then(|v| v.get(idx)).and_then(|o| o.as_ref());

@@ -221,10 +221,18 @@ impl FileSorterApp {
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.busy = true;
-        self.busy_label = if options.ai_category_only && self.active_model_id.is_some() {
-            "AI Category Sort analyzing files...".to_string()
-        } else if options.ai_auto_sort && self.active_model_id.is_some() {
-            "AI Auto Sort analyzing files...".to_string()
+        self.busy_label = if options.ai_category_only {
+            if self.active_model_id.is_some() {
+                "Smart + AI Category Sort analyzing files...".to_string()
+            } else {
+                "Smart Category Sort analyzing files...".to_string()
+            }
+        } else if options.ai_auto_sort {
+            if self.active_model_id.is_some() {
+                "Smart + AI Auto Sort analyzing files...".to_string()
+            } else {
+                "Smart Auto Sort analyzing files...".to_string()
+            }
         } else if options.group_media_by_device && options.mode != SortMode::YearMonth {
             "Building preview (+ device EXIF)...".to_string()
         } else if options.ai_enabled && self.active_model_id.is_some() {
@@ -257,30 +265,12 @@ impl FileSorterApp {
     }
 
     fn run_ai_category_only_preview(&mut self) {
-        if self.active_model_id.is_none() {
-            self.nav = NavView::AiModel;
-            self.status = if self.installed {
-                "Click Load Model to enable AI Category Sort.".to_string()
-            } else {
-                "Download and load SmolLM2 360M first to use AI Category Sort.".to_string()
-            };
-            return;
-        }
         self.options.ai_category_only = true;
         self.options.ai_auto_sort = false;
         self.run_preview(None);
     }
 
     fn run_ai_auto_sort_preview(&mut self) {
-        if self.active_model_id.is_none() {
-            self.nav = NavView::AiModel;
-            self.status = if self.installed {
-                "Click Load Model to enable AI Auto Sort.".to_string()
-            } else {
-                "Download and load SmolLM2 360M first to use AI Auto Sort.".to_string()
-            };
-            return;
-        }
         self.options.ai_category_only = false;
         self.options.ai_auto_sort = true;
         self.run_preview(None);

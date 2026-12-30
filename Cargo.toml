@@ -1,6 +1,6 @@
 [package]
 name = "file-sorter"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "High-speed pure-Rust Windows folder and drive file sorter with EXIF device/date sorting and local AI"
 

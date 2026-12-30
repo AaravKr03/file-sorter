@@ -18,9 +18,12 @@
   - **Skips project repos, games, and portable apps** (`.git`, `Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, `pom.xml`, `build.gradle`, `*.sln`, `*.csproj`, `*.exe.config`, `BUILD-MANIFEST.json`, `.exe` + `.dll`/`bin`/`lib`/`engine`/`app`, `*_Data`, `node_modules`, `target`, `Projects`, `Games`, `cache`).
   - Never overwrites collisions (auto-renames `file (1).jpg`).
   - Compact `.file-sorter-undo.json` Undo log works even after app restarts.
-- **Optional Local AI (`SmolLM2 360M` — Apache 2.0):** Pure-Rust **Candle** inference (`Q4_K_M`, ~260 MB) using Windows Schannel `native-tls` and zero-copy native `argmax(0)`:
-  - **AI Category Only** — fast flat whole-category classification (`<Category>\file`, no extension folder, no subfolder) with ~55-token prompt, `max_tokens = 4`, semantic cache, and flat deterministic fallback.
-  - **AI Auto Sort** — few-shot semantic classification (`<Category>\<Subfolder>\file`) with strict noise rejection and `Apply Moves` executing the previewed plan without re-running AI.
+- **Optional Local AI (`SmolLM2 360M` — Apache 2.0) + Multi-Signal Semantic Engine (`src/classifier.rs`):** Pure-Rust **Candle** inference (`Q4_K_M`, ~260 MB) paired with a zero-dependency multi-signal classifier (`75 µs/file`):
+  - **20 canonical zero-overlap categories** (`Finance`, `Education`, `Career`, `Legal`, `Health`, `Travel`, `Personal`, `Documents`, `Images`, `Videos`, `Audio`, `Software`, `Hardware`, `Gaming`, `Code`, `Data`, `Design`, `Security`, `Archives`, `Other`) — prevents fragmented synonym folders and echoed filename junk folders.
+  - **Deep pure-Rust signal peeks:** camelCase + digit-boundary tokenization, parent-folder context, **ZIP internal header peek** (photo backup vs code archive vs docs vs game mod vs fonts), **PDF `/Title`/`/Subject` metadata peek**, **PNG/JPEG/WebP/GIF resolution peek** (wallpapers vs phone screenshots vs icons), text content sniffing, and **sibling cluster stabilization**.
+  - **Prior-calibrated constrained AI logit scoring:** Runs only on low-confidence files (1 forward pass, extension-compatible candidates, null-prompt baseline subtraction to eliminate small-LLM label bias).
+  - **AI Category Only** — fast flat `<Category>\file` (no extension folder, no subfolder). Works instantly even without loading the model, and refines ambiguous files when `SmolLM2 360M` is loaded.
+  - **AI Auto Sort** — smart `<Category>\<Subfolder>\file` with `Apply Moves` executing the previewed plan without re-running classification.
   - **Hybrid whitelist subfolders** — deterministic keyword routing first, then closed-whitelist AI refinement.
 
 ### Android Companion (`android/`)
@@ -48,6 +51,7 @@ Measured via `file-sorter.exe --bench` on a synthetic **7,413-file tree** (`5,00
 ```powershell
 cargo test
 cargo build --release
+.\target\release\file-sorter.exe --eval
 .\target\release\file-sorter.exe --bench
 ```
 

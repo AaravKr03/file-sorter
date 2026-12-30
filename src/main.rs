@@ -3,6 +3,8 @@
 mod ai;
 mod app;
 mod bench;
+mod classifier;
+mod eval;
 mod media_meta;
 mod sorter;
 mod theme;
@@ -25,6 +27,10 @@ fn load_window_icon() -> Option<Arc<egui::IconData>> {
 fn main() -> eframe::Result<()> {
     if std::env::args().any(|a| a == "--bench") {
         bench::run_bench();
+        return Ok(());
+    }
+    if std::env::args().any(|a| a == "--eval") {
+        eval::run_eval();
         return Ok(());
     }
 

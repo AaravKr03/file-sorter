@@ -242,6 +242,8 @@ pub struct LocalAiEngine {
     weights: quantized_llama::ModelWeights,
     tokenizer: tokenizers::Tokenizer,
     eos_token_ids: Vec<u32>,
+    /// Pre-computed first-token IDs for each canonical category (single forward-pass logit scoring!).
+    canonical_token_ids: Vec<(&'static str, u32)>,
     cache: FxHashMap<String, Option<(String, String)>>,
     pub classified_count: usize,
     pub cache_hits: usize,
@@ -274,16 +276,246 @@ impl LocalAiEngine {
             }
         }
 
+        // Pre-resolve the first token ID for each canonical category label.
+        // We skip labels whose first token collides to guarantee unambiguous 1-pass scoring.
+        let mut canonical_token_ids = Vec::with_capacity(crate::classifier::CANONICAL_CATEGORIES.len());
+        let mut seen_ids = Vec::with_capacity(crate::classifier::CANONICAL_CATEGORIES.len());
+        for &cat in crate::classifier::CANONICAL_CATEGORIES {
+            if let Ok(encs) = tokenizer.encode(cat, &EncodeOptions::default()).wait() {
+                if let Some(&first_id) = encs.first().and_then(|e| e.ids().first()) {
+                    if !seen_ids.contains(&first_id) {
+                        seen_ids.push(first_id);
+                        canonical_token_ids.push((cat, first_id));
+                    }
+                }
+            }
+        }
+
         Ok(Self {
             spec,
             device,
             weights,
             tokenizer,
             eos_token_ids,
+            canonical_token_ids,
             cache: FxHashMap::default(),
             classified_count: 0,
             cache_hits: 0,
         })
+    }
+
+    /// Single-forward-pass **prior-calibrated constrained logit classifier**.
+    /// Restricts candidates to extension-compatible categories (so a `.png` can NEVER be sent to
+    /// `Archives`!) and subtracts null-prompt logits (Contextual Calibration) to eliminate small-LLM
+    /// label-frequency bias. Zero autoregressive decoding, zero hallucinated folder names.
+    pub fn score_canonical_category(
+        &mut self,
+        file_name: &str,
+        ext_lower: &str,
+        snippet: Option<&str>,
+    ) -> Option<(&'static str, f32)> {
+        let sig = format!("clog2::{ext_lower}::{}", signature_key(file_name, ext_lower, snippet));
+        if let Some(cached) = self.cache.get(&sig) {
+            self.cache_hits += 1;
+            return cached.as_ref().map(|(cat, conf_str)| {
+                let c = crate::classifier::normalize_to_canonical(cat);
+                let conf = conf_str.parse::<f32>().unwrap_or(0.6);
+                (c, conf)
+            });
+        }
+
+        let allowed = crate::classifier::compatible_categories(ext_lower);
+        let cands: Vec<(&'static str, u32)> = self
+            .canonical_token_ids
+            .iter()
+            .copied()
+            .filter(|(cat, _)| allowed.contains(cat))
+            .collect();
+        if cands.len() < 2 {
+            self.classified_count += 1;
+            self.cache.insert(sig, None);
+            return None;
+        }
+
+        let options = allowed.join(", ");
+        let prompt = build_calibrated_logit_prompt(&options, file_name, ext_lower, snippet);
+        let file_logits = self.forward_last_logits(&prompt).ok()?;
+
+        // Cache the null-prompt baseline logits once per candidate list (eliminates label bias!).
+        let null_sig = format!("null_prior::{options}");
+        let prior_vals: Vec<f32> = if let Some(Some((_, raw_csv))) = self.cache.get(&null_sig) {
+            raw_csv
+                .split(',')
+                .filter_map(|s| s.parse::<f32>().ok())
+                .collect()
+        } else {
+            let null_prompt = build_calibrated_logit_prompt(&options, "document", ext_lower, None);
+            let nl = self.forward_last_logits(&null_prompt).ok()?;
+            let vals: Vec<f32> = cands
+                .iter()
+                .map(|&(_, id)| nl.get(id as usize).copied().unwrap_or(0.0))
+                .collect();
+            let csv = vals
+                .iter()
+                .map(|v| format!("{v:.3}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            self.cache.insert(null_sig, Some((String::new(), csv)));
+            vals
+        };
+
+        let mut best_cat = "Other";
+        let mut best_score = f32::NEG_INFINITY;
+        let mut second_score = f32::NEG_INFINITY;
+        let mut scores: Vec<(&'static str, f32)> = Vec::with_capacity(cands.len());
+
+        for (i, &(cat, tok_id)) in cands.iter().enumerate() {
+            let raw = file_logits.get(tok_id as usize).copied().unwrap_or(f32::NEG_INFINITY);
+            let prior = prior_vals.get(i).copied().unwrap_or(0.0);
+            let calibrated = raw - prior;
+            scores.push((cat, calibrated));
+            if calibrated > best_score {
+                second_score = best_score;
+                best_score = calibrated;
+                best_cat = cat;
+            } else if calibrated > second_score {
+                second_score = calibrated;
+            }
+        }
+        if scores.is_empty() {
+            self.classified_count += 1;
+            self.cache.insert(sig, None);
+            return None;
+        }
+
+        let mut exp_sum = 0.0f32;
+        for &(_, v) in &scores {
+            exp_sum += (v - best_score).exp();
+        }
+        let prob = if exp_sum > 0.0 { 1.0 / exp_sum } else { 0.0 };
+        let margin = best_score - second_score;
+
+        // Require high calibrated confidence + clear margin so uncertain small-LLM guesses fall back safely.
+        let result = if best_cat != "Other" && prob >= 0.48 && margin >= 0.70 {
+            Some((best_cat, prob))
+        } else {
+            None
+        };
+
+        self.classified_count += 1;
+        self.cache.insert(
+            sig,
+            result.map(|(c, p)| (c.to_string(), format!("{p:.3}"))),
+        );
+        result
+    }
+
+    /// Single-forward-pass constrained subfolder picker inside an already-chosen canonical category.
+    pub fn score_canonical_subfolder(
+        &mut self,
+        file_name: &str,
+        ext_lower: &str,
+        category: &str,
+        snippet: Option<&str>,
+    ) -> Option<&'static str> {
+        let allowed = crate::classifier::canonical_subfolders(category);
+        if allowed.len() <= 1 {
+            return allowed.first().copied();
+        }
+
+        let sig = format!("slog::{category}::{}", signature_key(file_name, ext_lower, snippet));
+        if let Some(cached) = self.cache.get(&sig) {
+            self.cache_hits += 1;
+            return cached
+                .as_ref()
+                .and_then(|(_, sub)| allowed.iter().copied().find(|&s| s == sub));
+        }
+
+        let mut cand_ids: Vec<(&'static str, u32)> = Vec::with_capacity(allowed.len());
+        let mut seen = Vec::with_capacity(allowed.len());
+        for &sub in allowed {
+            if sub == "General" {
+                continue;
+            }
+            if let Ok(encs) = self.tokenizer.encode(sub, &EncodeOptions::default()).wait() {
+                if let Some(&id) = encs.first().and_then(|e| e.ids().first()) {
+                    if !seen.contains(&id) {
+                        seen.push(id);
+                        cand_ids.push((sub, id));
+                    }
+                }
+            }
+        }
+        if cand_ids.is_empty() {
+            return Some("General");
+        }
+
+        let prompt = build_subfolder_logit_prompt(file_name, ext_lower, category, allowed, snippet);
+        let logits_vec = self.forward_last_logits(&prompt).ok()?;
+
+        let mut best_sub = "General";
+        let mut best_logit = f32::NEG_INFINITY;
+        let mut second_logit = f32::NEG_INFINITY;
+        for &(sub, tok_id) in &cand_ids {
+            if let Some(&v) = logits_vec.get(tok_id as usize) {
+                if v > best_logit {
+                    second_logit = best_logit;
+                    best_logit = v;
+                    best_sub = sub;
+                } else if v > second_logit {
+                    second_logit = v;
+                }
+            }
+        }
+
+        let result = if best_logit - second_logit >= 0.30 {
+            Some(best_sub)
+        } else {
+            None
+        };
+
+        self.classified_count += 1;
+        self.cache.insert(
+            sig,
+            result.map(|s| (category.to_string(), s.to_string())),
+        );
+        result
+    }
+
+    fn forward_last_logits(&mut self, prompt: &str) -> Result<Vec<f32>, String> {
+        let encodings = self
+            .tokenizer
+            .encode(prompt, &EncodeOptions::default())
+            .wait()
+            .map_err(|e| format!("Tokenize failed: {e}"))?;
+        let prompt_ids: Vec<u32> = encodings
+            .first()
+            .map(|e| e.ids().to_vec())
+            .unwrap_or_default();
+        if prompt_ids.is_empty() {
+            return Err("Empty prompt tokens".to_string());
+        }
+        let input = Tensor::new(prompt_ids.as_slice(), &self.device)
+            .and_then(|t| t.unsqueeze(0))
+            .map_err(|e| format!("Tensor error: {e}"))?;
+        let logits = self
+            .weights
+            .forward(&input, 0)
+            .map_err(|e| format!("Inference error: {e}"))?;
+        let logits = logits
+            .squeeze(0)
+            .map_err(|e| format!("Logits squeeze error: {e}"))?;
+        let last_logits = if logits.dims().len() == 2 {
+            let len = logits.dims()[0];
+            logits
+                .get(len - 1)
+                .map_err(|e| format!("Logits index error: {e}"))?
+        } else {
+            logits
+        };
+        last_logits
+            .to_vec1::<f32>()
+            .map_err(|e| format!("Logits copy error: {e}"))
     }
 
     /// Classifies a file into a strictly validated `(Category, Subfolder)` pair.
@@ -329,68 +561,91 @@ impl LocalAiEngine {
         parsed
     }
 
-    /// Fast flat whole-category classification using SmolLM2's own knowledge:
-    /// returns a single clean top-level `<Category>` (NO subfolder, NO extension folder).
-    /// Uses a compact ~55-token few-shot prompt and max 4 decode tokens (~3x faster than 2-level AI).
+    /// Fast flat whole-category classification:
+    /// 1. Multi-signal deterministic scorer (filename tokens + content/ZIP/PDF/dimension peeks).
+    /// 2. Single-forward-pass constrained logit scoring on SmolLM2 ONLY when uncertain.
+    /// Zero chance of echoed filename folders like `Aakasamlookatara` or `Wallhaven-396dp9192`.
+    #[allow(dead_code)]
     pub fn classify_category_only(
         &mut self,
         file_name: &str,
         ext_lower: &str,
         snippet: Option<&str>,
     ) -> String {
-        let sig = format!("cat::{}", signature_key(file_name, ext_lower, snippet));
-        if let Some(cached) = self.cache.get(&sig) {
+        let hints = crate::classifier::FileSignalHints {
+            content_text: snippet.map(str::to_string),
+            zip_summary: None,
+            image_dims: None,
+        };
+        let det = crate::classifier::classify_multi_signal(file_name, ext_lower, None, 0, &hints);
+        if det.confidence >= 0.72 {
             self.cache_hits += 1;
-            if let Some((cat, _)) = cached {
-                return cat.clone();
-            }
-            return crate::sorter::categorize_extension_bytes(ext_lower.as_bytes()).to_string();
+            return det.category.to_string();
         }
-
-        let prompt = build_category_only_prompt(file_name, ext_lower, snippet);
-        let parsed = self
-            .generate_short(&prompt, 4)
-            .ok()
-            .and_then(|raw| validate_ai_category_only(&raw, ext_lower));
-
-        self.classified_count += 1;
-        self.cache.insert(
-            sig,
-            parsed.as_ref().map(|c| (c.clone(), String::new())),
-        );
-        parsed.unwrap_or_else(|| {
-            crate::sorter::categorize_extension_bytes(ext_lower.as_bytes()).to_string()
-        })
+        if let Some((ai_cat, _conf)) = self.score_canonical_category(file_name, ext_lower, snippet) {
+            return ai_cat.to_string();
+        }
+        det.category.to_string()
     }
 
-    /// Uses the loaded LLM's own semantic knowledge (few-shot prompt) to pick clean
-    /// `Category/Subfolder` folders (e.g., `Finance/Invoices`, `Education/Notes`, `Photos/Travel`).
-    /// Applies strict quality guards so garbage echoes (`1png`, `Aadhaarpdf`, `Import Numpy`) are
-    /// rejected and cleanly fall back to deterministic rules.
+    /// Smart 2-level `Category/Subfolder` classification:
+    /// 1. Multi-signal deterministic scorer (high confidence -> instant, 0 hallucinations).
+    /// 2. Single-forward-pass constrained logit scoring for ambiguous files only.
+    /// 3. Strictly canonical categories & subfolders — zero junk folders ever.
+    #[allow(dead_code)]
     pub fn classify_auto(
         &mut self,
         file_name: &str,
         ext_lower: &str,
         snippet: Option<&str>,
     ) -> (String, String) {
-        let sig = format!("auto::{}", signature_key(file_name, ext_lower, snippet));
-        if let Some(cached) = self.cache.get(&sig) {
+        let hints = crate::classifier::FileSignalHints {
+            content_text: snippet.map(str::to_string),
+            zip_summary: None,
+            image_dims: None,
+        };
+        let det = crate::classifier::classify_multi_signal(file_name, ext_lower, None, 0, &hints);
+        if det.confidence >= 0.72 {
             self.cache_hits += 1;
-            if let Some(pair) = cached {
-                return pair.clone();
-            }
-            return auto_fallback_pair(file_name, ext_lower);
+            return (det.category.to_string(), det.subfolder.to_string());
         }
+        let category = self
+            .score_canonical_category(file_name, ext_lower, snippet)
+            .map(|(c, _)| c)
+            .unwrap_or(det.category);
+        let sub = if category == det.category && det.subfolder != "General" {
+            det.subfolder
+        } else {
+            self.score_canonical_subfolder(file_name, ext_lower, category, snippet)
+                .unwrap_or("General")
+        };
+        (category.to_string(), sub.to_string())
+    }
 
-        let prompt = build_auto_sort_prompt(file_name, ext_lower, snippet);
-        let parsed = self
-            .generate_short(&prompt, 12)
-            .ok()
-            .and_then(|raw| validate_ai_auto_pair(&raw, ext_lower));
-
-        self.classified_count += 1;
-        self.cache.insert(sig, parsed.clone());
-        parsed.unwrap_or_else(|| auto_fallback_pair(file_name, ext_lower))
+    /// Refines a low-confidence `Classification` using single-forward-pass constrained logit scoring.
+    pub fn refine_classification(
+        &mut self,
+        file_name: &str,
+        ext_lower: &str,
+        snippet: Option<&str>,
+        current: &mut crate::classifier::Classification,
+        pick_subfolder: bool,
+    ) {
+        if current.confidence >= 0.72 {
+            return;
+        }
+        if let Some((ai_cat, prob)) = self.score_canonical_category(file_name, ext_lower, snippet) {
+            if ai_cat != current.category || current.source == crate::classifier::ClassSource::Heuristic {
+                current.category = ai_cat;
+                current.confidence = prob.clamp(0.65, 0.90);
+                current.source = crate::classifier::ClassSource::LocalAi;
+                if pick_subfolder {
+                    current.subfolder = self
+                        .score_canonical_subfolder(file_name, ext_lower, ai_cat, snippet)
+                        .unwrap_or("General");
+                }
+            }
+        }
     }
 
     fn generate_short(&mut self, prompt: &str, max_tokens: usize) -> Result<String, String> {
@@ -641,31 +896,37 @@ fn build_classification_prompt(
     )
 }
 
-fn build_category_only_prompt(file_name: &str, ext_lower: &str, snippet: Option<&str>) -> String {
+fn build_calibrated_logit_prompt(
+    options: &str,
+    file_name: &str,
+    ext_lower: &str,
+    snippet: Option<&str>,
+) -> String {
     let mut user = format!("File: {file_name}");
     if !ext_lower.is_empty() {
         user.push_str(&format!(" (.{ext_lower})"));
     }
     if let Some(s) = snippet {
-        let trimmed: String = s
+        let clean: String = s
             .chars()
             .filter(|c| !c.is_control() || *c == ' ')
-            .take(96)
-            .collect();
-        let clean = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+            .take(100)
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         if !clean.is_empty() {
             user.push_str(&format!("\nHint: {clean}"));
         }
     }
     format!(
         "<|im_start|>system\n\
-         Pick ONE broad folder category using your knowledge (1 word only, no extensions, no slashes).\n\
-         invoice_april.pdf -> Finance\n\
-         10th_marksheet.pdf -> Education\n\
-         resume_alex.docx -> Career\n\
-         goa_beach.jpg -> Photos\n\
-         lease.pdf -> Legal\n\
-         setup.exe -> Software\n\
+         Classify into ONE exact category: {options}.\n\
+         invoice.pdf -> Finance\n\
+         resume.docx -> Career\n\
+         blood_test.pdf -> Health\n\
+         flight_ticket.pdf -> Travel\n\
+         marksheet.pdf -> Education\n\
          <|im_end|>\n\
          <|im_start|>user\n\
          {user}\n\
@@ -674,6 +935,40 @@ fn build_category_only_prompt(file_name: &str, ext_lower: &str, snippet: Option<
     )
 }
 
+fn build_subfolder_logit_prompt(
+    file_name: &str,
+    ext_lower: &str,
+    category: &str,
+    allowed: &[&str],
+    snippet: Option<&str>,
+) -> String {
+    let options = allowed.join(", ");
+    let mut user = format!("Category: {category}\nFile: {file_name} (.{ext_lower})");
+    if let Some(s) = snippet {
+        let clean: String = s
+            .chars()
+            .filter(|c| !c.is_control() || *c == ' ')
+            .take(100)
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !clean.is_empty() {
+            user.push_str(&format!("\nHint: {clean}"));
+        }
+    }
+    format!(
+        "<|im_start|>system\n\
+         Pick ONE exact subfolder from: {options}. Reply with that word only.\n\
+         <|im_end|>\n\
+         <|im_start|>user\n\
+         {user}\n\
+         <|im_end|>\n\
+         <|im_start|>assistant\n"
+    )
+}
+
+#[cfg(test)]
 /// Validates single-word flat AI Category output, reusing strict noise/extension/OS-path guards.
 pub fn validate_ai_category_only(raw: &str, ext_lower: &str) -> Option<String> {
     let first_line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
@@ -701,53 +996,7 @@ pub fn validate_ai_category_only(raw: &str, ext_lower: &str) -> Option<String> {
     Some(cat)
 }
 
-fn auto_fallback_pair(file_name: &str, ext_lower: &str) -> (String, String) {
-    let base = crate::sorter::categorize_extension_bytes(ext_lower.as_bytes());
-    if let Some((cat, sub)) = smart_keyword_route(file_name, ext_lower, base) {
-        (cat.to_string(), sub.to_string())
-    } else if ext_lower.is_empty() {
-        (base.to_string(), "General".to_string())
-    } else {
-        (base.to_string(), ext_lower.to_ascii_uppercase())
-    }
-}
-
-fn build_auto_sort_prompt(file_name: &str, ext_lower: &str, snippet: Option<&str>) -> String {
-    let mut user = format!("File: {file_name}");
-    if !ext_lower.is_empty() {
-        user.push_str(&format!(" (.{ext_lower})"));
-    }
-    if let Some(s) = snippet {
-        let trimmed: String = s
-            .chars()
-            .filter(|c| !c.is_control() || *c == ' ')
-            .take(140)
-            .collect();
-        let clean = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !clean.is_empty() {
-            user.push_str(&format!("\nContent: {clean}"));
-        }
-    }
-    format!(
-        "<|im_start|>system\n\
-         Organize files using your own knowledge. Reply ONLY as Category/Subfolder (1-2 clean words each, no file extensions, no quotes).\n\
-         Examples:\n\
-         invoice_april.pdf -> Finance/Invoices\n\
-         10th_marksheet.pdf -> Education/Certificates\n\
-         resume_alex.docx -> Career/Resumes\n\
-         physics_notes.txt -> Education/Notes\n\
-         goa_beach_01.jpg -> Photos/Travel\n\
-         budget_2026.xlsx -> Finance/Budgets\n\
-         lease_agreement.pdf -> Legal/Contracts\n\
-         setup_tool.exe -> Software/Installers\n\
-         <|im_end|>\n\
-         <|im_start|>user\n\
-         {user}\n\
-         <|im_end|>\n\
-         <|im_start|>assistant\n"
-    )
-}
-
+#[cfg(test)]
 /// Strict semantic validator for AI Auto Sort output.
 /// Allows any clean AI-chosen `Category/Subfolder` while blocking echoed filenames,
 /// jammed extensions (`aadhaarpdf`, `1png`), code fragments (`import numpy`), dates, and OS paths.
@@ -792,6 +1041,7 @@ pub fn validate_ai_auto_pair(raw: &str, ext_lower: &str) -> Option<(String, Stri
     Some((category, subfolder))
 }
 
+#[cfg(test)]
 fn clean_ai_segment(raw: &str, ext_lower: &str) -> Option<String> {
     const BLOCKED_EXACT: &[&str] = &[
         "windows",
@@ -1000,7 +1250,19 @@ pub fn read_text_snippet(path: &Path, ext_lower: &str) -> Option<String> {
     }
 }
 
+/// Also checks filename-echo guard when validating legacy free-form suggestions.
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn validate_ai_label_no_echo(candidate: &str, file_name: &str, ext_lower: &str) -> Option<String> {
+    let clean = clean_ai_segment(candidate, ext_lower)?;
+    if crate::classifier::is_filename_echo(&clean, file_name) {
+        return None;
+    }
+    Some(clean)
+}
+
 /// Returns true if a text snippet is likely helpful because the filename stem is generic.
+#[allow(dead_code)]
 pub fn should_read_snippet(file_name: &str, ext_lower: &str) -> bool {
     if !matches!(ext_lower, "txt" | "md" | "csv" | "log" | "json" | "toml" | "yaml" | "yml") {
         return false;
