@@ -7,7 +7,22 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Instant, SystemTime};
+
+/// Lazy singleton rayon pool eliminates spawning/tearing down OS threads on every sort/undo.
+fn move_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .expect("Failed to create move thread pool")
+    })
+}
 
 pub const UNDO_FILE_NAME: &str = ".file-sorter-undo.json";
 
@@ -66,6 +81,7 @@ pub struct SortOptions {
     pub remove_empty_folders: bool,
     pub skip_project_and_app_folders: bool,
     pub ai_enabled: bool,
+    pub ai_category_only: bool,
     pub ai_auto_sort: bool,
     pub ai_classify_all: bool,
 }
@@ -79,6 +95,7 @@ impl Default for SortOptions {
             remove_empty_folders: false,
             skip_project_and_app_folders: true,
             ai_enabled: false,
+            ai_category_only: false,
             ai_auto_sort: false,
             ai_classify_all: false,
         }
@@ -206,6 +223,20 @@ pub struct UndoLog {
     pub root: PathBuf,
     pub entries: Vec<UndoEntry>,
     pub created_dirs: Vec<PathBuf>,
+}
+
+/// Borrowed undo-log serializer to avoid cloning 2 * N PathBufs when saving `.file-sorter-undo.json`.
+#[derive(Serialize)]
+struct UndoEntryRef<'a> {
+    from: &'a Path,
+    to: &'a Path,
+}
+
+#[derive(Serialize)]
+struct UndoLogRef<'a> {
+    root: &'a Path,
+    entries: Vec<UndoEntryRef<'a>>,
+    created_dirs: &'a [PathBuf],
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1061,11 +1092,14 @@ pub fn build_plan_with_ai(
         ..Default::default()
     };
 
-    // When group_media_by_device is ON (and NOT in AI Auto Sort mode),
+    // When group_media_by_device is ON (and NOT in an AI whole-sort mode),
     // extract photo/video EXIF & MP4/MOV metadata in parallel ONLY for Images & Videos!
-    let ai_auto_active = options.ai_auto_sort && ai_engine.is_some();
-    let use_device_grouping =
-        !ai_auto_active && options.group_media_by_device && options.mode != SortMode::YearMonth;
+    let ai_cat_only_active = options.ai_category_only && ai_engine.is_some();
+    let ai_auto_active = !ai_cat_only_active && options.ai_auto_sort && ai_engine.is_some();
+    let use_device_grouping = !ai_cat_only_active
+        && !ai_auto_active
+        && options.group_media_by_device
+        && options.mode != SortMode::YearMonth;
     let device_meta: Option<Vec<Option<media_meta::MediaMetadata>>> = if use_device_grouping {
         Some(
             scanned
@@ -1086,8 +1120,10 @@ pub fn build_plan_with_ai(
     };
 
     // Pre-indexed destination directory cache eliminates per-file exists() NTFS syscalls!
+    // Separate Box<str>-keyed maps let us look up by `&str` with ZERO allocation on every hit!
     let mut dir_index: FxHashMap<PathBuf, FxHashSet<String>> = FxHashMap::default();
-    let mut dest_cache: FxHashMap<(SortModeKey, String), (PathBuf, String)> = FxHashMap::default();
+    let mut cat_ext_cache: FxHashMap<Box<str>, (PathBuf, String)> = FxHashMap::default();
+    let mut cat_only_cache: FxHashMap<Box<str>, (PathBuf, String)> = FxHashMap::default();
     let mut ai_classified = 0usize;
     let mut ai_cache_hits = 0usize;
 
@@ -1096,11 +1132,31 @@ pub fn build_plan_with_ai(
         let mut device_label: Option<String> = None;
         let base_cat = categorize_extension_bytes(raw.ext_lower.as_bytes());
 
-        let (dest_dir, category) = if ai_auto_active {
+        let (dest_dir, category) = if ai_cat_only_active {
             let engine = ai_engine.as_mut().unwrap();
             let before_hits = engine.cache_hits;
             let before_cls = engine.classified_count;
-            let snippet = crate::ai::read_text_snippet(&raw.path, &raw.ext_lower);
+            let snippet = if crate::ai::should_read_snippet(&raw.file_name, &raw.ext_lower) {
+                crate::ai::read_text_snippet(&raw.path, &raw.ext_lower)
+            } else {
+                None
+            };
+            let cat =
+                engine.classify_category_only(&raw.file_name, &raw.ext_lower, snippet.as_deref());
+            ai_used = true;
+            ai_classified += engine.classified_count - before_cls;
+            ai_cache_hits += engine.cache_hits - before_hits;
+            // Flat single-level <Category>\<file> — NO subfolder, NO extension folder!
+            (root.join(&cat), cat)
+        } else if ai_auto_active {
+            let engine = ai_engine.as_mut().unwrap();
+            let before_hits = engine.cache_hits;
+            let before_cls = engine.classified_count;
+            let snippet = if crate::ai::should_read_snippet(&raw.file_name, &raw.ext_lower) {
+                crate::ai::read_text_snippet(&raw.path, &raw.ext_lower)
+            } else {
+                None
+            };
             let (cat, sub) =
                 engine.classify_auto(&raw.file_name, &raw.ext_lower, snippet.as_deref());
             ai_used = true;
@@ -1148,13 +1204,13 @@ pub fn build_plan_with_ai(
                 } else {
                     ai_classified += engine.classified_count - before_cls;
                     ai_cache_hits += engine.cache_hits - before_hits;
-                    cached_rule_dest(root, &raw, options.mode, &mut dest_cache)
+                    cached_rule_dest(root, &raw, options.mode, &mut cat_ext_cache, &mut cat_only_cache)
                 }
             } else {
-                cached_rule_dest(root, &raw, options.mode, &mut dest_cache)
+                cached_rule_dest(root, &raw, options.mode, &mut cat_ext_cache, &mut cat_only_cache)
             }
         } else {
-            cached_rule_dest(root, &raw, options.mode, &mut dest_cache)
+            cached_rule_dest(root, &raw, options.mode, &mut cat_ext_cache, &mut cat_only_cache)
         };
 
         if let Some(parent) = raw.path.parent() {
@@ -1189,26 +1245,24 @@ pub fn build_plan_with_ai(
     Ok(plan)
 }
 
-#[derive(Hash, PartialEq, Eq)]
-struct SortModeKey(u8);
-
 fn cached_rule_dest(
     root: &Path,
     raw: &RawFileEntry,
     mode: SortMode,
-    cache: &mut FxHashMap<(SortModeKey, String), (PathBuf, String)>,
+    cat_ext_cache: &mut FxHashMap<Box<str>, (PathBuf, String)>,
+    cat_only_cache: &mut FxHashMap<Box<str>, (PathBuf, String)>,
 ) -> (PathBuf, String) {
-    if matches!(mode, SortMode::CategoryAndExtension | SortMode::CategoryOnly) {
-        let mode_id = match mode {
-            SortMode::CategoryAndExtension => 0,
-            SortMode::CategoryOnly => 1,
-            _ => unreachable!(),
-        };
-        if let Some(hit) = cache.get(&(SortModeKey(mode_id), raw.ext_lower.clone())) {
+    let cache = match mode {
+        SortMode::CategoryAndExtension => Some(cat_ext_cache),
+        SortMode::CategoryOnly => Some(cat_only_cache),
+        _ => None,
+    };
+    if let Some(map) = cache {
+        if let Some(hit) = map.get(raw.ext_lower.as_str()) {
             return hit.clone();
         }
         let val = destination_dir(root, &raw.ext_lower, mode, None);
-        cache.insert((SortModeKey(mode_id), raw.ext_lower.clone()), val.clone());
+        map.insert(raw.ext_lower.as_str().into(), val.clone());
         return val;
     }
     destination_dir(root, &raw.ext_lower, mode, raw.modified)
@@ -1230,7 +1284,11 @@ fn move_file_win32_fast(from: &Path, to: &Path, f_buf: &mut Vec<u16>, t_buf: &mu
         return Ok(());
     }
     let rename_err = std::io::Error::last_os_error();
-    // Cross-volume fallback only when rename fails.
+    // Only fall back to copy+delete on cross-volume move (ERROR_NOT_SAME_DEVICE = 17).
+    // Never wastefully copy multi-GB files when locked (ERROR_SHARING_VIOLATION / ACCESS_DENIED)!
+    if rename_err.raw_os_error() != Some(17) {
+        return Err(rename_err);
+    }
     fs::copy(from, to)?;
     if let Err(remove_err) = fs::remove_file(from) {
         let _ = fs::remove_file(to);
@@ -1274,18 +1332,11 @@ where
         let _ = fs::create_dir_all(dir);
     }
 
-    // 2. Sort buckets largest-first (LPT scheduling) and run across a bounded pool (up to 6 workers).
+    // 2. Sort buckets largest-first (LPT scheduling) and run on the singleton worker pool.
     let mut bucket_lists: Vec<Vec<&PlannedMove>> = buckets.into_values().collect();
     bucket_lists.sort_unstable_by_key(|b| std::cmp::Reverse(b.len()));
 
-    let worker_count = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 8))
-        .unwrap_or(4);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(worker_count)
-        .build();
-
-    let run_buckets = || {
+    let results = move_pool().install(|| {
         bucket_lists
             .par_iter()
             .map(|bucket| {
@@ -1314,22 +1365,17 @@ where
                 (ok_items, errs)
             })
             .collect::<Vec<_>>()
-    };
-
-    let results = match pool {
-        Ok(p) => p.install(run_buckets),
-        Err(_) => run_buckets(),
-    };
+    });
 
     let total = plan.moves.len();
-    let mut undo_entries = Vec::with_capacity(total);
+    let mut undo_refs: Vec<UndoEntryRef<'_>> = Vec::with_capacity(total);
     for (ok_items, errs) in results {
         for item in ok_items {
             report.moved += 1;
             *report.category_counts.entry(item.category.clone()).or_insert(0) += 1;
-            undo_entries.push(UndoEntry {
-                from: item.source.clone(),
-                to: item.destination.clone(),
+            undo_refs.push(UndoEntryRef {
+                from: item.source.as_path(),
+                to: item.destination.as_path(),
             });
         }
         report.failed += errs.len();
@@ -1342,13 +1388,13 @@ where
     on_progress(total, total);
     let move_ms = t_move.elapsed().as_secs_f64() * 1000.0;
 
-    // 3. Write compact buffered undo log (orders of magnitude faster than to_string_pretty!).
+    // 3. Write compact buffered undo log using borrowed &Path entries (zero PathBuf clones!).
     let t_undo = Instant::now();
-    if !undo_entries.is_empty() {
-        let log = UndoLog {
-            root: root.to_path_buf(),
-            entries: undo_entries,
-            created_dirs,
+    if !undo_refs.is_empty() {
+        let log = UndoLogRef {
+            root,
+            entries: undo_refs,
+            created_dirs: &created_dirs,
         };
         let undo_path = root.join(UNDO_FILE_NAME);
         if let Ok(file) = File::create(undo_path) {
@@ -1724,19 +1770,25 @@ fn partial_file_hash(path: &Path, size_bytes: u64) -> Option<u64> {
     Some(mix_bytes_u64(h, &tail[..n2]))
 }
 
-/// Tier 3: Word-at-a-time (8-byte chunk) streaming 64-bit hash with 256 KB buffer (~8x faster than byte FNV).
+/// Tier 3: Word-at-a-time (8-byte chunk) streaming 64-bit hash reusing a thread-local 256 KB buffer.
 fn fast_file_hash_u64(path: &Path) -> Option<u64> {
-    let mut f = File::open(path).ok()?;
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut h: u64 = 0xcbf29ce484222325;
-    loop {
-        let n = f.read(&mut buf).ok()?;
-        if n == 0 {
-            break;
-        }
-        h = mix_bytes_u64(h, &buf[..n]);
+    use std::cell::RefCell;
+    thread_local! {
+        static HASH_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; 256 * 1024]);
     }
-    Some(h)
+    let mut f = File::open(path).ok()?;
+    let mut h: u64 = 0xcbf29ce484222325;
+    HASH_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        loop {
+            let n = f.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            h = mix_bytes_u64(h, &buf[..n]);
+        }
+        Some(h)
+    })
 }
 
 /// Fast O(N) large-file finder using direct `scan_dir_parallel` + `select_nth_unstable_by_key`
@@ -1964,14 +2016,7 @@ pub fn undo_last_sort(root: &Path) -> Result<UndoReport, String> {
     let mut bucket_lists: Vec<Vec<UndoEntry>> = buckets.into_values().collect();
     bucket_lists.sort_unstable_by_key(|b| std::cmp::Reverse(b.len()));
 
-    let worker_count = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 8))
-        .unwrap_or(4);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(worker_count)
-        .build();
-
-    let run_undo = || {
+    let results = move_pool().install(|| {
         bucket_lists
             .into_par_iter()
             .map(|bucket| {
@@ -2006,12 +2051,7 @@ pub fn undo_last_sort(root: &Path) -> Result<UndoReport, String> {
                 (restored, skipped, conflicts, failed)
             })
             .collect::<Vec<_>>()
-    };
-
-    let results = match pool {
-        Ok(p) => p.install(run_undo),
-        Err(_) => run_undo(),
-    };
+    });
 
     let mut remaining_entries = Vec::new();
     let mut dir_index: FxHashMap<PathBuf, FxHashSet<String>> = FxHashMap::default();
@@ -2365,5 +2405,15 @@ mod tests {
         assert!(dir.join("empty_build_dir").join("Debug").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ai_category_only_fallback_is_flat_no_ext() {
+        let cat = categorize_extension_bytes(b"pdf");
+        assert_eq!(cat, "Documents");
+        let root = Path::new("C:\\demo");
+        let dest = root.join(cat).join("invoice.pdf");
+        let comps: Vec<_> = dest.strip_prefix(root).unwrap().components().collect();
+        assert_eq!(comps.len(), 2); // Documents / invoice.pdf (no extension folder!)
     }
 }

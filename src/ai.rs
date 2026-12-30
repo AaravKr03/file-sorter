@@ -329,6 +329,40 @@ impl LocalAiEngine {
         parsed
     }
 
+    /// Fast flat whole-category classification using SmolLM2's own knowledge:
+    /// returns a single clean top-level `<Category>` (NO subfolder, NO extension folder).
+    /// Uses a compact ~55-token few-shot prompt and max 4 decode tokens (~3x faster than 2-level AI).
+    pub fn classify_category_only(
+        &mut self,
+        file_name: &str,
+        ext_lower: &str,
+        snippet: Option<&str>,
+    ) -> String {
+        let sig = format!("cat::{}", signature_key(file_name, ext_lower, snippet));
+        if let Some(cached) = self.cache.get(&sig) {
+            self.cache_hits += 1;
+            if let Some((cat, _)) = cached {
+                return cat.clone();
+            }
+            return crate::sorter::categorize_extension_bytes(ext_lower.as_bytes()).to_string();
+        }
+
+        let prompt = build_category_only_prompt(file_name, ext_lower, snippet);
+        let parsed = self
+            .generate_short(&prompt, 4)
+            .ok()
+            .and_then(|raw| validate_ai_category_only(&raw, ext_lower));
+
+        self.classified_count += 1;
+        self.cache.insert(
+            sig,
+            parsed.as_ref().map(|c| (c.clone(), String::new())),
+        );
+        parsed.unwrap_or_else(|| {
+            crate::sorter::categorize_extension_bytes(ext_lower.as_bytes()).to_string()
+        })
+    }
+
     /// Uses the loaded LLM's own semantic knowledge (few-shot prompt) to pick clean
     /// `Category/Subfolder` folders (e.g., `Finance/Invoices`, `Education/Notes`, `Photos/Travel`).
     /// Applies strict quality guards so garbage echoes (`1png`, `Aadhaarpdf`, `Import Numpy`) are
@@ -440,16 +474,8 @@ impl LocalAiEngine {
 }
 
 fn argmax_token(logits: &Tensor) -> candle_core::Result<u32> {
-    let vals = logits.to_vec1::<f32>()?;
-    let mut best_idx = 0usize;
-    let mut best_val = f32::NEG_INFINITY;
-    for (i, &v) in vals.iter().enumerate() {
-        if v > best_val {
-            best_val = v;
-            best_idx = i;
-        }
-    }
-    Ok(best_idx as u32)
+    // Native Candle argmax avoids copying the full ~196 KB vocab logits Vec<f32> on every token.
+    logits.argmax(0)?.to_scalar::<u32>()
 }
 
 /// Closed whitelist of clean subfolder names per category so small LLMs can never hallucinate junk folders.
@@ -613,6 +639,66 @@ fn build_classification_prompt(
          <|im_end|>\n\
          <|im_start|>assistant\n"
     )
+}
+
+fn build_category_only_prompt(file_name: &str, ext_lower: &str, snippet: Option<&str>) -> String {
+    let mut user = format!("File: {file_name}");
+    if !ext_lower.is_empty() {
+        user.push_str(&format!(" (.{ext_lower})"));
+    }
+    if let Some(s) = snippet {
+        let trimmed: String = s
+            .chars()
+            .filter(|c| !c.is_control() || *c == ' ')
+            .take(96)
+            .collect();
+        let clean = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !clean.is_empty() {
+            user.push_str(&format!("\nHint: {clean}"));
+        }
+    }
+    format!(
+        "<|im_start|>system\n\
+         Pick ONE broad folder category using your knowledge (1 word only, no extensions, no slashes).\n\
+         invoice_april.pdf -> Finance\n\
+         10th_marksheet.pdf -> Education\n\
+         resume_alex.docx -> Career\n\
+         goa_beach.jpg -> Photos\n\
+         lease.pdf -> Legal\n\
+         setup.exe -> Software\n\
+         <|im_end|>\n\
+         <|im_start|>user\n\
+         {user}\n\
+         <|im_end|>\n\
+         <|im_start|>assistant\n"
+    )
+}
+
+/// Validates single-word flat AI Category output, reusing strict noise/extension/OS-path guards.
+pub fn validate_ai_category_only(raw: &str, ext_lower: &str) -> Option<String> {
+    let first_line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    if first_line.contains("..") {
+        return None;
+    }
+    let rhs = first_line
+        .rsplit("->")
+        .next()
+        .unwrap_or(first_line)
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '.' | ' ' | '-' | ':'));
+
+    let first_seg = rhs
+        .replace('\\', "/")
+        .split('/')
+        .map(str::trim)
+        .find(|s| !s.is_empty())?
+        .to_string();
+
+    let cat = clean_ai_segment(&first_seg, ext_lower)?;
+    if cat.eq_ignore_ascii_case("category") || cat.eq_ignore_ascii_case("subfolder") {
+        return None;
+    }
+    Some(cat)
 }
 
 fn auto_fallback_pair(file_name: &str, ext_lower: &str) -> (String, String) {
@@ -914,6 +1000,14 @@ pub fn read_text_snippet(path: &Path, ext_lower: &str) -> Option<String> {
     }
 }
 
+/// Returns true if a text snippet is likely helpful because the filename stem is generic.
+pub fn should_read_snippet(file_name: &str, ext_lower: &str) -> bool {
+    if !matches!(ext_lower, "txt" | "md" | "csv" | "log" | "json" | "toml" | "yaml" | "yml") {
+        return false;
+    }
+    is_ambiguous_file(file_name, ext_lower)
+}
+
 #[cfg(test)]
 /// Legacy free-form parser retained only for traversal-guard unit tests.
 pub fn parse_ai_folder_pair(raw: &str) -> Option<(String, String)> {
@@ -1064,6 +1158,29 @@ mod tests {
         assert_eq!(validate_ai_auto_pair("../../Windows/System32", "exe"), None);
         assert_eq!(validate_ai_auto_pair("123456/789", "txt"), None);
         assert_eq!(validate_ai_auto_pair("Category/Subfolder", "pdf"), None);
+    }
+
+    #[test]
+    fn validates_ai_category_only_and_rejects_noise() {
+        assert_eq!(
+            validate_ai_category_only("Finance\n", "pdf"),
+            Some("Finance".to_string())
+        );
+        assert_eq!(
+            validate_ai_category_only("education/certificates", "pdf"),
+            Some("Education".to_string())
+        );
+        assert_eq!(
+            validate_ai_category_only("goa.jpg -> Photos", "jpg"),
+            Some("Photos".to_string())
+        );
+        assert_eq!(validate_ai_category_only("1png", "png"), None);
+        assert_eq!(validate_ai_category_only("Aadhaarpdf", "pdf"), None);
+        assert_eq!(validate_ai_category_only("Import Numpy", "py"), None);
+        assert_eq!(validate_ai_category_only("2026-01-01", "txt"), None);
+        assert_eq!(validate_ai_category_only("Windows", "exe"), None);
+        assert_eq!(validate_ai_category_only("../../etc", "txt"), None);
+        assert_eq!(validate_ai_category_only("a", "txt"), None);
     }
 
     #[test]

@@ -7,19 +7,21 @@
 ### Windows Desktop (`file-sorter.exe`)
 - **Warm Terracotta & Cream UI** — terracotta navigation rail with live `Sorted` counter, `Sort. Simplify.` hero with custom logo, search/path bar, drive shortcuts (`C:\`, `D:\`, `F:\`), 4 Quick Action cards (`Auto Sort`, `By Device`, `Find Duplicates`, `Large Files`), 3×2 `Categories` grid with progress bars, and `Recent Files` / `Preview` table.
 - **Custom Logo** — embedded multi-size `assets/icon.ico` (Explorer, Taskbar, Title Bar) and header emblem (`assets/logo.png`).
-- **5 Sort Structures:**
-  - `Category / Ext` — `Images\JPG\photo.jpg`
-  - `Category (No Ext)` — `Images\photo.jpg`
-  - `Device / Year / Month` — `Images\Apple iPhone 15 Pro\2026\12-December\IMG_4821.heic` *(pure-Rust `nom-exif` for photos & videos; falls back to `Unknown Device` & file modified date)*
-  - `Category / Date` — `Images\2026\12-December\photo.jpg`
+- **Sort Structures:**
+  - `Category / Ext` — `Images\JPG\photo.jpg` *(or `Images\<Device>\YYYY\MM-Month\photo.jpg` with the integrated **By device** toggle)*
+  - `Category (No Ext)` — `Images\photo.jpg` *(with optional **By device** media grouping)*
+  - `Category / Date` — `Images\2026\12-December\photo.jpg` *(with optional **By device** media grouping)*
   - `Year / Month` — `2026\12-December\photo.jpg`
-- **Built-in Utilities:** Read-only **Duplicate Finder** (size bucket + content hash), **Large Files** top-50 inspector, **+ Folder** creator, live search filter.
+- **Built-in Utilities:** Read-only **Duplicate Finder** (3-tier: size bucket → 8 KB partial hash → word-at-a-time 256 KB full hash with thread-local buffer, `Show`, confirmed `Delete`, `Move Extras to Review`), **Large Files** O(N) top-50 inspector with size filter pills, **+ Folder** creator, live search filter.
 - **Built-in Safety:**
   - Always skips Windows OS directories (`Windows`, `Program Files`, `ProgramData`, `$Recycle.Bin`, `System Volume Information`, `AppData`), hidden/system files, symlinks/junctions, and the running `.exe`.
   - **Skips project repos, games, and portable apps** (`.git`, `Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, `pom.xml`, `build.gradle`, `*.sln`, `*.csproj`, `*.exe.config`, `BUILD-MANIFEST.json`, `.exe` + `.dll`/`bin`/`lib`/`engine`/`app`, `*_Data`, `node_modules`, `target`, `Projects`, `Games`, `cache`).
   - Never overwrites collisions (auto-renames `file (1).jpg`).
   - Compact `.file-sorter-undo.json` Undo log works even after app restarts.
-- **Optional Local AI (`SmolLM2 360M` — Apache 2.0):** Pure-Rust **Candle** inference (`Q4_K_M`, ~260 MB) using Windows Schannel `native-tls`, deterministic keyword routing first, and a closed subfolder whitelist (no hallucinated folders).
+- **Optional Local AI (`SmolLM2 360M` — Apache 2.0):** Pure-Rust **Candle** inference (`Q4_K_M`, ~260 MB) using Windows Schannel `native-tls` and zero-copy native `argmax(0)`:
+  - **AI Category Only** — fast flat whole-category classification (`<Category>\file`, no extension folder, no subfolder) with ~55-token prompt, `max_tokens = 4`, semantic cache, and flat deterministic fallback.
+  - **AI Auto Sort** — few-shot semantic classification (`<Category>\<Subfolder>\file`) with strict noise rejection and `Apply Moves` executing the previewed plan without re-running AI.
+  - **Hybrid whitelist subfolders** — deterministic keyword routing first, then closed-whitelist AI refinement.
 
 ### Android Companion (`android/`)
 - Native **Kotlin + Jetpack Compose** app sharing the exact same **terracotta & cream design**, **logo**, **safety rules**, **`.file-sorter-undo.json` Undo format**, **`Device / Year / Month`** media sorting (`ExifInterface` + `MediaMetadataRetriever`), **Duplicates**, and **Large Files** views.
@@ -29,14 +31,16 @@
 
 Measured via `file-sorter.exe --bench` on a synthetic **7,413-file tree** (`5,000` loose, `2,000` nested, `413` inside `10` protected Rust/Node/Game folders) on **AMD Ryzen 5 5600H (6C/12T), 15.4 GB RAM**:
 
-| Stage | Baseline | Optimized Engine | Speedup |
-| :--- | :---: | :---: | :---: |
-| **Scan** | *(combined)* | **`6.52 ms`** (`1,137,714 files/s`) | — |
-| **Plan** | `591.74 ms` (`12,522/s`) | **`13.36 ms`** (`554,670 files/s`) | **44.3×** |
-| **Move (7,000 files)** | `3,902.0 ms` | **`1,071.9 ms`** (`6,530 files/s`) | **3.6×** |
-| **Undo log write** | *(inside move)* | **`4.14 ms`** | — |
-| **Undo restore** | `4,346.9 ms` | **`2,064.0 ms`** (`3,391 files/s`) | **2.1×** |
-| **Total end-to-end** | `4,493.8 ms` (`1,558/s`) | **`1,089.5 ms`** (`6,425 files/s`) | **4.1×** |
+| Stage | Latest Run (`--bench`) | Throughput |
+| :--- | :---: | :---: |
+| **Snapshot (best/5)** | **`10.55 ms`** | `663,759 files/s` |
+| **Scan (best/5)** | **`7.88 ms`** | `940,462 files/s` |
+| **Plan (best/5)** | **`17.54 ms`** | `422,752 files/s` |
+| **Large Files (best/5)** | **`8.58 ms`** | top 50 (O(N)) |
+| **Duplicates (best/3)** | **`154.59 ms`** | 3-tier hash (3 groups) |
+| **Move (7,000 files)** | **`1,295.80 ms`** | `5,402 files/s` |
+| **Undo log write** | **`5.01 ms`** | borrowed zero-clone JSON |
+| **Undo restore** | **`2,783.28 ms`** | `2,515 files/s` |
 
 ## Build
 
